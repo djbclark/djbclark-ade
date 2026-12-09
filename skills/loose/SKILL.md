@@ -422,10 +422,10 @@ Paseo, launchd, Keychain, `hermes-ping` or Mac process list.
 ## Running `/loose` across idle sessions
 
 Use [`loose-all`](../loose-all/SKILL.md) for fleet sweeps. It contacts eligible
-idle sessions directly via `ade-tell-all-local idle --codex-plan-mode`, including
-dispatched workers, with staggered sends and timeline-only ACKs. Internal,
-plugin and retired helpers are always skipped. Follow with the remote and
-local coverage audit. Standing watchers may receive `/loose` and retain
+idle sessions on connected Paseo boxes directly, including dispatched workers,
+with a per-box stagger and timeline ACKs. Dann runs its own sweep. Internal,
+plugin and retired helpers are always skipped. Review the fleet report for
+unavailable boxes and missed ACKs. Standing watchers may receive `/loose` and retain
 their roles under Rule 4.
 
 ## What this is not

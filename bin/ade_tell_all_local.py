@@ -1,4 +1,4 @@
-"""Broadcast to local Paseo agents through their leads and plan, quiesce, or rebind cross-host workspace transfers.
+"""Broadcast through local leads, sweep idle Paseo agents across boxes, or coordinate workspace transfers.
 
 Solves: stop new agent dispatches and reach safe idle points without interrupting
 active work or spending model tokens on fleet monitoring.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
@@ -21,8 +22,10 @@ import sys
 import tempfile
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import ade_coord
+from ade_fleet_router import local_host_name
 import ade_lead_of
 import ade_lead_succession as succession
 import ade_send_guard
@@ -32,6 +35,9 @@ from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 
 LATEST = "latest.json"
 STATE_ENV = "ADE_TELL_ALL_LOCAL_STATE"
+IDLE_DELAY_SECONDS = 10.0
+DANN_HOSTS = {"dann", "techno-euphora"}
+PLAN_COMMAND = re.compile(r"^[/\$](loose|steps)(?=\s|$)", re.IGNORECASE)
 ACTIVE = {"running", "starting", "initializing"}
 LIVE = {"idle", *ACTIVE}
 ANSI = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])|\x9b[0-?]*[ -/]*[@-~]")
@@ -106,7 +112,7 @@ def coordination():
         return {}
 
 
-def assignment_owners(config):
+def assignment_owners(config, *, server=None):
     roles = mapping(config.get("roles"))
     identity = mapping(config.get("identity"))
     owners = {}
@@ -117,9 +123,10 @@ def assignment_owners(config):
             continue
         role = mapping(roles.get(role_id))
         owner = mapping(role.get("owner"))
-        if role.get("state") != "active" or not all(
-            identity.get(key) and owner.get(key) == identity[key] for key in ("host", "server")
-        ):
+        owner_is_local = all(identity.get(key) and owner.get(key) == identity[key] for key in ("host", "server"))
+        if server is not None:
+            owner_is_local = bool(owner.get("host")) and owner.get("server") == server
+        if role.get("state") != "active" or not owner_is_local:
             continue
         epoch = assignment.get("ownership_epoch")
         if epoch is not None and epoch != role.get("ownership_epoch"):
@@ -511,8 +518,10 @@ def send_environment(caller):
 
 
 def queue_message(client, target, prompt, env):
-    daemon_target = client.target
-    host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
+    host = getattr(client, "endpoint", None)
+    if host is None:
+        daemon_target = client.target
+        host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
     try:
         result = subprocess.run(
             ["paseo", "--host", host, "send", "--no-wait", "--json", "--behavior", "queue",
@@ -536,6 +545,106 @@ def queue_message(client, target, prompt, env):
                 or "Update the Paseo host to queue a message" in error):
             return "this Paseo version requires a local agent sender for queue delivery"
     return "send outcome unknown (unconfirmed response)"
+
+
+def paseo_json(*args, env, allow_status_handshake=False):
+    try:
+        result = subprocess.run(["paseo", *args, "--json"], capture_output=True, text=True,
+                                encoding="utf-8", timeout=10, check=False, env=env)
+        payload = json.loads(result.stdout or result.stderr)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise DaemonError("Paseo CLI request did not return usable JSON") from exc
+    if result.returncode == 0:
+        return payload
+
+    # Older daemons may complete the authenticated handshake without answering
+    # the CLI's newer status RPC. The CLI reports that handshake in error.details.
+    error = mapping(mapping(payload).get("error"))
+    details = mapping(error.get("details"))
+    if (allow_status_handshake and error.get("code") == "DAEMON_REQUEST_TIMEOUT"
+            and details.get("connectedDaemon") == "reachable"):
+        return details
+    raise DaemonError("Paseo CLI request failed")
+
+
+class RemoteIdleClient:
+    """Read through Paseo's registered endpoint using the normal CLI auth."""
+
+    def __init__(self, server, endpoint, env):
+        self.server = server
+        self.endpoint = endpoint
+        self.env = env
+
+    def _read(self, *args):
+        return paseo_json("--host", self.endpoint, *args, env=self.env)
+
+    def verify_server(self):
+        observed = paseo_json("--host", self.endpoint, "daemon", "status",
+                              env=self.env, allow_status_handshake=True)
+        if (not isinstance(observed, dict) or observed.get("connectedDaemon") != "reachable"
+                or observed.get("serverId") != self.server):
+            raise DaemonError("live endpoint does not match its registered server ID")
+
+    def _rows(self, *args):
+        rows = self._read(*args)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise DaemonError("Paseo remote inventory is not a row list")
+        return rows
+
+    def list_agents(self, **_kwargs):
+        return self._rows("ls", "-g", "--background")
+
+    def list_workspaces(self, **_kwargs):
+        return self._rows("workspace", "ls")
+
+    def list_pending_permissions(self):
+        return self._rows("permit", "ls")
+
+    def inspect_agent(self, ident, *, cli_shape=True):
+        info = self._read("agent", "inspect", ident)
+        if not isinstance(info, dict) or agent_id(info.get("Id")) != ident or info.get("Archived") is not False:
+            raise DaemonError("Remote agent could not be verified unarchived")
+        if cli_shape:
+            return info
+        # CLI inspect on older boxes omits labels. Refresh the summary instead of
+        # trusting the sweep's initial inventory for ownership or helper checks.
+        row = next((r for r in self.list_agents() if agent_id(r.get("id")) == ident), None)
+        if row is None or row.get("status") != "idle":
+            raise DaemonError("Remote agent is no longer listed idle")
+        return row | {"status": info.get("Status"), "archivedAt": info.get("ArchivedAt"),
+                      "pendingPermissions": info.get("PendingPermissions"),
+                      "parentAgentId": info.get("ParentAgentId")}
+
+    def iter_agent_timeline_pages(self, ident, *, limit):
+        result = self._read("agent", "logs", ident, "--tail", str(max(limit, 100)))
+        if not isinstance(result, dict) or result.get("agentId") != ident or not isinstance(result.get("items"), list):
+            raise DaemonError("Remote timeline is unavailable")
+        yield result["items"], None, None
+
+    def get_agent_activity(self, ident, *, limit):
+        return {}
+
+
+def connected_idle_hosts(env):
+    """Read the local daemon's registered online boxes and their CLI endpoints."""
+    rows = paseo_json("host", "ls", env=env)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise DaemonError("Paseo host inventory is not a row list")
+    return rows
+
+
+def connected_endpoint(value):
+    if not isinstance(value, str) or any(ch.isspace() for ch in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme not in {"ws", "wss", "tcp", "ssh"} or not url.hostname:
+            return None
+        if url.password or url.query or url.fragment:
+            return None
+        return value
+    except ValueError:
+        return None
 
 
 MAX_TRANSFER_BYTES = 128 * 1024 * 1024
@@ -1435,13 +1544,14 @@ def transfer_rebind(args, client, caller):
 
 
 class Monitor:
-    def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep, server=None):
         self.args = args
         self.client = client
         self.caller = caller
         self.clock = clock
         self.sleep = sleep
-        self.server = client.status().get("serverId")
+        self.remote = server is not None
+        self.server = server if self.remote else client.status().get("serverId")
         self.required = set()
         self.deliveries = []
         self.blocked = {}
@@ -1469,6 +1579,8 @@ class Monitor:
         }
 
     def refresh(self):
+        if self.remote:
+            self.client.verify_server()
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
         caller = self.caller
         scoped = bool(self.args.lead)
@@ -1476,7 +1588,7 @@ class Monitor:
         non_worker = bool(getattr(self.args, "non_worker", False))
         direct = bool(getattr(self.args, "direct", False))
         config = (ade_coord.config() or {}) if (scoped or non_worker) else coordination()
-        assignments = assignment_owners(config)
+        assignments = assignment_owners(config, server=self.server if self.remote else None)
         self.assignments = assignments
         if scoped:
             if idle_only and self.initialized and self.initial_scope is not None:
@@ -1611,7 +1723,8 @@ class Monitor:
     def _final_eligibility_check(self, target, non_worker):
         """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
         try:
-            decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local")
+            location = {"remote_host": self.client.endpoint} if self.remote else {}
+            decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local", **location)
             guard_reason = clean(decision.reason)
             guard_unverified = (
                 bool(getattr(decision, "replaced_by", None))
@@ -1663,6 +1776,8 @@ class Monitor:
                 continue
             if sent_in_pass > 0 and delay > 0:
                 self.sleep(delay)
+            if self.remote:
+                self.client.verify_server()
             info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
             if info is None:
                 if idle_only:
@@ -1673,32 +1788,24 @@ class Monitor:
             plan_mode_status = ""
             provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
             plan_codex = getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value)
-            # Direct fleet audits leave dispatched workers able to request their own archive.
-            if plan_codex and idle_only and worker_reason(target, info, self.assignments):
+            if plan_codex and worker_reason(target, info, self.assignments):
                 plan_mode_status = "preserved-worker-mode"
-                plan_codex = False
-            if plan_codex:
-                try:
-                    self.client.set_agent_feature(target, "plan_mode", True)
-                    plan_mode_status = "set"
-                except (DaemonError, OSError, AttributeError) as exc:
-                    plan_mode_status = f"failed: {clean(str(exc), 120)}"
-                # Re-verify eligibility after the feature RPC in case the target started a turn,
-                # gained a pending permission, or changed labels/ownership while waiting.
-                info2, fail_reason2, fresh_status2 = self._final_eligibility_check(target, non_worker)
-                if info2 is None:
-                    if idle_only:
-                        self._skip_waiting(target, waiting, fail_reason2, status_override=fresh_status2)
-                    else:
-                        self.blocked[target] = fail_reason2
-                    continue
+            elif plan_codex:
+                plan_mode_status = "plugin-requested"
             message_id = str(uuid.uuid4())
-            status = queue_message(self.client, target, self.prompt(waiting, message_id), self.env)
+            prompt = self.prompt(waiting, message_id, plan_mode=plan_mode_status == "plugin-requested")
+            status = queue_message(self.client, target, prompt, self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
             sent_in_pass += 1
 
-    def prompt(self, workers, message_id):
+    def prompt(self, workers, message_id, *, plan_mode=False):
         body = self.args.message or QUIET
+        if getattr(self.args, "codex_plan_mode", False):
+            command = PLAN_COMMAND.match(body)
+            if command and not plan_mode:
+                body = f"Run /{command[1]}." + body[command.end():]
+            elif plan_mode and not command:
+                raise ValueError("--codex-plan-mode requires a message starting with /loose or /steps")
         if self.args.reason:
             body += "\nReason: " + self.args.reason
         ack = self.ack_text(message_id)
@@ -1724,7 +1831,7 @@ class Monitor:
         return self.required - self.acknowledged() - self.caller_owned
 
     def report(self, kind, number, start, *, diagnose=False, writers=None):
-        processes = process_table()
+        processes = {} if self.remote else process_table()
         pid_agents = {}
         for pid, proc in processes.items():
             if proc.name in PROVIDERS or (diagnose and proc.name in {"bgrun", "gh-pr-wait"}):
@@ -1794,26 +1901,164 @@ class Monitor:
         }
 
     def run(self, directory, directory_fd):
-        start = self.clock()
-        number = 0
-        while True:
-            self.refresh()
-            self.deliver()
-            complete = not self.pending() and (not self.args.quiet or not self.running)
-            writers = writer_status(self.writer_windows) if self.args.lead and self.args.quiet else None
-            complete = complete and (writers is None or writers["complete"])
-            due = self.clock() >= start + (number + 1) * self.args.interval
-            if complete or due:
-                number += int(due)
-                timed_out = number >= self.args.max_reports and not complete
-                kind = "complete" if complete else "progress"
-                report = self.report(kind, number, start, diagnose=timed_out, writers=writers)
-                write_report(directory, directory_fd, report)
-                show(report, self.args.json)
-                if complete or timed_out:
-                    return 2 if timed_out else 0
-            next_report = start + (number + 1) * self.args.interval
-            self.sleep(min(self.args.poll_seconds, max(0, next_report - self.clock())))
+        return run_monitor(self, directory, directory_fd)
+
+
+def run_monitor(monitor, directory, directory_fd):
+    args = monitor.args
+    start = monitor.clock()
+    number = 0
+    while True:
+        monitor.refresh()
+        monitor.deliver()
+        complete = not monitor.pending() and (not args.quiet or not monitor.running)
+        writers = writer_status(monitor.writer_windows) if args.lead and args.quiet else None
+        complete = complete and (writers is None or writers["complete"])
+        due = monitor.clock() >= start + (number + 1) * args.interval
+        if complete or due:
+            number += int(due)
+            timed_out = number >= args.max_reports and not complete
+            kind = "complete" if complete else "progress"
+            report = monitor.report(kind, number, start, diagnose=timed_out, writers=writers)
+            write_report(directory, directory_fd, report)
+            show(report, args.json)
+            if complete or timed_out:
+                return 2 if timed_out else 0
+        next_report = start + (number + 1) * args.interval
+        monitor.sleep(min(args.poll_seconds, max(0, next_report - monitor.clock())))
+
+
+class FleetIdleSweep:
+    """Run one staggered idle monitor per connected box and emit one report."""
+
+    def __init__(self, local):
+        self.args = local.args
+        self.clock = local.clock
+        self.sleep = local.sleep
+        self.monitors = {local.server: (local_host_name(), local)}
+        self.excluded = []
+        self.unavailable = {}
+        self.failures = {}
+        if local_host_name().casefold() in DANN_HOSTS:
+            return
+        try:
+            rows = connected_idle_hosts(local.env)
+        except DaemonError:
+            self.unavailable["?"] = {"host": "?", "reason": "connected-host discovery failed"}
+            return
+
+        endpoints = {}
+        endpoint_owners = {}
+        for row in rows:
+            host = clean(row.get("label")) or "?"
+            raw_endpoint = connected_endpoint(row.get("targetDescription"))
+            endpoint_host = urlsplit(raw_endpoint).hostname.split(".", 1)[0] if raw_endpoint else ""
+            if row.get("enabled") is not True or row.get("status") != "online":
+                continue
+            try:
+                ident = server_id(row.get("serverId"))
+            except ValueError:
+                self.unavailable["?"] = {"host": host, "reason": "connected box has no valid server ID"}
+                continue
+            if ident == local.server:
+                continue
+            if {host.casefold(), endpoint_host.casefold()} & DANN_HOSTS:
+                self.excluded.append({"server_id": ident, "host": host, "reason": "Dann runs its own sweeps"})
+                continue
+            if raw_endpoint is None:
+                self.unavailable[ident] = {"server_id": ident, "host": host, "reason": "no usable registered CLI endpoint"}
+                continue
+            if ident in endpoints:
+                if endpoints[ident] == raw_endpoint:
+                    continue
+                self.monitors.pop(ident, None)
+                self.unavailable[ident] = {"server_id": ident, "host": host, "reason": "ambiguous registered CLI endpoint"}
+                continue
+            endpoints[ident] = raw_endpoint
+            prior = endpoint_owners.setdefault(raw_endpoint, ident)
+            if prior != ident:
+                prior_host, _ = self.monitors.pop(prior, ("?", None))
+                for ambiguous, label in ((prior, prior_host), (ident, host)):
+                    self.unavailable.setdefault(ambiguous, {"server_id": ambiguous, "host": label,
+                                                            "reason": "endpoint shared by multiple server IDs"})
+                continue
+            client = RemoteIdleClient(ident, raw_endpoint, local.env)
+            monitor = Monitor(self.args, client, local.caller, clock=self.clock, sleep=self.sleep, server=ident)
+            self.monitors[ident] = (host, monitor)
+
+    def _each(self, method):
+        def invoke(item):
+            server, (_, monitor) = item
+            try:
+                getattr(monitor, method)()
+            except (DaemonError, OSError, ade_coord.CoordinationError, succession.SuccessionError):
+                return server
+            return None
+
+        work = [(server, box) for server, box in self.monitors.items()
+                if method != "deliver" or server not in self.failures]
+        if work:
+            with ThreadPoolExecutor(max_workers=min(8, len(work))) as pool:
+                for server in pool.map(invoke, work):
+                    if server is not None:
+                        self.failures[server] = f"{method} failed"
+
+    def refresh(self):
+        self.failures.clear()
+        self._each("refresh")
+
+    def deliver(self):
+        self._each("deliver")
+
+    def pending(self):
+        return bool(self.unavailable or self.failures or any(m.pending() for _, m in self.monitors.values()))
+
+    def report(self, kind, number, start, *, diagnose=False, writers=None):
+        combined = {"kind": kind, "mode": "idle", "scope": "fleet", "report": number,
+                    "elapsed_seconds": round(self.clock() - start, 2),
+                    "interval_seconds": self.args.interval, "max_reports": self.args.max_reports,
+                    "hosts": [], "excluded_hosts": self.excluded,
+                    "unavailable_hosts": list(self.unavailable.values())}
+        keys = ("running", "local_tui_processes_without_paseo_id", "caller_owned",
+                "plan", "acknowledged", "pending", "deliveries", "skipped")
+        if diagnose:
+            keys += ("diagnostics",)
+        for key in keys:
+            combined[key] = []
+        for server, (host, monitor) in self.monitors.items():
+            scope = {"server_id": server, "host": host}
+            failure = self.failures.get(server)
+            if failure:
+                combined["unavailable_hosts"].append(scope | {"reason": failure})
+            if not hasattr(monitor, "groups"):
+                continue
+            box = monitor.report(kind, number, start, diagnose=diagnose and not failure)
+            combined["hosts"].append(scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]})
+            for key in keys:
+                for row in box.get(key, ()):
+                    combined[key].append(row | scope if isinstance(row, dict) else row)
+        return combined
+
+    def run(self, directory, directory_fd):
+        return run_monitor(self, directory, directory_fd)
+
+
+def reset_plan_mode(client, args, caller):
+    monitor = Monitor(args, client, caller)
+    info, reason, _ = monitor._final_eligibility_check(args.agent, False)
+    if info is None:
+        raise ValueError(f"cannot reset Plan Mode: {reason}")
+    if not is_codex_provider(info.get("provider")):
+        raise ValueError("reset-plan-mode requires a Codex agent")
+    client.set_agent_feature(args.agent, "plan_mode", False)
+    current = client.inspect_agent(args.agent, cli_shape=False)
+    options = mapping(current.get("options"))
+    plan_feature = next((row for row in current.get("features") or [] if row.get("id") == "plan_mode"), {})
+    if options.get("plan_mode", plan_feature.get("value")) is not False:
+        raise DaemonError("Plan Mode reset was accepted but readback did not confirm false")
+    result = {"agent_id": args.agent, "server_id": monitor.server, "plan_mode": False}
+    print(json.dumps(result) if args.json else f"Plan Mode is off for {args.agent} on this box.")
+    return 0
 
 
 def show(report, as_json):
@@ -1894,8 +2139,11 @@ def parse_args(argv):
             workers.add_argument("--include-workers", dest="non_worker", action="store_false",
                                  help="include eligible idle workers (the default)")
             workers.add_argument("--non-worker", action="store_true", help="exclude dispatched workers")
-            command.add_argument("--codex-plan-mode", action="store_true")
-            command.add_argument("--delay", type=non_negative, default=3.0)
+            command.add_argument("--local-only", action="store_true", help="skip connected boxes for this idle sweep")
+            command.add_argument("--codex-plan-mode", action="store_true",
+                                 help="offer leading /loose or /steps to Codex's Plan Mode plugin")
+            command.add_argument("--delay", type=non_negative, default=IDLE_DELAY_SECONDS,
+                                 help="seconds between sends on each box (default: %(default)s)")
         else:
             mode = command.add_mutually_exclusive_group(required=name == "run")
             mode.add_argument("--quiet", action="store_true")
@@ -1911,6 +2159,9 @@ def parse_args(argv):
             command.add_argument("--interval", type=positive, default=180)
             command.add_argument("--max-reports", type=reports, default=3)
             command.add_argument("--poll-seconds", type=positive, default=5)
+    reset = subcommands.add_parser("reset-plan-mode", help="clear Plan Mode on one verified idle local Codex tab")
+    reset.add_argument("agent", type=lead_argument)
+    reset.add_argument("--json", action="store_true")
     transfer = subcommands.add_parser("transfer-plan")
     selection = transfer.add_mutually_exclusive_group(required=True)
     selection.add_argument("--lead", type=lead_argument, action="append", default=[])
@@ -1927,7 +2178,7 @@ def parse_args(argv):
     rebind.add_argument("--reconcile-unsent-orientation", type=lead_argument, action="append", default=[])
     rebind.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    if args.command in {"status", "transfer-plan", "transfer-rebind"}:
+    if args.command in {"status", "reset-plan-mode", "transfer-plan", "transfer-rebind"}:
         return args
     if args.command == "idle":
         positional_msg = getattr(args, "positional_message", None)
@@ -1948,6 +2199,8 @@ def parse_args(argv):
         args.message = clean(args.message, 8000, multiline=True)
         if not args.message:
             parser.error("--message must contain text")
+    if args.codex_plan_mode and (not args.message or not PLAN_COMMAND.match(args.message)):
+        parser.error("--codex-plan-mode requires a message starting with /loose or /steps")
     return args
 
 
@@ -1962,11 +2215,16 @@ def main(argv=None):
         if args.command in {"transfer-plan", "transfer-rebind"}:
             return main_transfer(args, client)
         caller = agent_id(resolve_paseo_agent_id())
+        if args.command == "reset-plan-mode":
+            return reset_plan_mode(client, args, caller)
         monitor = Monitor(args, client, caller)
+        if args.command == "idle" and not args.local_only and not args.lead:
+            monitor = FleetIdleSweep(monitor)
         if args.command == "plan" or args.dry_run:
             monitor.refresh()
-            show(monitor.report("plan", 0, monitor.clock()), args.json)
-            return 0
+            plan = monitor.report("plan", 0, monitor.clock())
+            show(plan, args.json)
+            return 2 if plan.get("unavailable_hosts") else 0
         with state_directory(args.state_dir, create=True) as fd:
             check_latest(fd)
             return monitor.run(args.state_dir, fd)

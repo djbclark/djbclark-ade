@@ -1322,7 +1322,7 @@ def test_idle_dry_run_main_no_writes_and_timeout_skips_unrelated_running(monkeyp
     monkeypatch.setattr(tell, "resolve_paseo_agent_id", lambda: CALLER)
     monkeypatch.setattr(tell, "queue_message", lambda *_a: (_ for _ in ()).throw(AssertionError("dry-run sent")))
     state_dir = tmp_path / "no-create"
-    assert tell.main(["idle", "--dry-run", "--state-dir", str(state_dir), "--message", "Run /loose", "--json"]) == 0
+    assert tell.main(["idle", "--local-only", "--dry-run", "--state-dir", str(state_dir), "--message", "Run /loose", "--json"]) == 0
     assert not state_dir.exists()
     plan_out = json.loads(capsys.readouterr().out)
     assert plan_out["kind"] == "plan"
@@ -1376,7 +1376,7 @@ def test_idle_cli_arg_validation():
     assert parsed.direct is True
     assert parsed.idle_only is True
     assert parsed.non_worker is False
-    assert parsed.delay == 3.0
+    assert parsed.delay == 10.0
     assert parsed.message == "Run /loose"
 
     run_parsed = tell.parse_args(["run", "--message", "hi"])
@@ -1390,6 +1390,7 @@ def test_idle_cli_arg_validation():
         ["idle", "   "],
         ["idle", "pos", "--message", "flag"],
         ["idle", "Run /loose", "--delay", "-1"],
+        ["idle", "--codex-plan-mode", "Anything"],
         ["idle", "Run /loose", "--include-workers", "--non-worker"],
         ["plan", "--quiet", "--idle-only"],
         ["plan", "--quiet", "--direct"],
@@ -1402,65 +1403,206 @@ def test_idle_cli_arg_validation():
             tell.parse_args(bad)
 
 
-def test_codex_plan_mode_sets_feature_only_for_codex_and_records_failures(monkeypatch, tmp_path, capsys):
-    codex_ok = ident(60)
-    codex_fail = ident(61)
-    codex_busy = ident(62)
-    claude_agent = ident(63)
-    codex_turns_busy = ident(64)
-    codex_profile = ident(65)
-    codex_worker = ident(66)
-    assert tell.is_codex_provider("codex-mcp-chrome-devtools")
+def test_codex_plan_flag_only_routes_an_owned_slash_invocation(monkeypatch, tmp_path, capsys):
+    codex_profile, codex_worker, claude_agent = map(ident, (60, 61, 62))
     assert tell.is_codex_provider("codex-mcp-chrome-devtools/gpt-6.2-sol")
     assert not tell.is_codex_provider("claude/claude-sonnet-5-5")
     client = Daemon(
-        row(CALLER, "running"),
-        row(codex_ok, "idle", provider="codex/gpt-6.2-sol"),
-        row(codex_fail, "idle", provider="openai/gpt-6"),
-        row(codex_busy, "running", provider="codex"),
-        row(claude_agent, "idle", provider="claude/claude-sonnet-5-5"),
-        row(codex_turns_busy, "idle", provider="codex/gpt-6.2-sol"),
-        row(codex_profile, "idle", provider="codex-mcp-chrome-devtools/gpt-6.2-sol"),
-        row(codex_worker, "idle", provider="codex", labels={"ade.lead": LEAD}),
+        row(CALLER), row(LEAD, "idle", provider="codex"), row(codex_profile, "idle", provider="openai/gpt-6"),
+        row(claude_agent, "idle", provider="claude"), row(codex_worker, "idle", provider="codex", background=True),
     )
-    feature_calls = []
-
-    def fake_set_feature(agent_id, feature_id, value):
-        feature_calls.append((agent_id, feature_id, value))
-        if agent_id == codex_turns_busy:
-            # Target becomes busy while set_agent_feature is in flight; post-feature recheck must skip send.
-            client.agents[codex_turns_busy]["status"] = "running"
-            return {"success": True}
-        if agent_id == codex_fail:
-            raise tell.DaemonError("unsupported feature")
-        return {"success": True}
-
-    client.set_agent_feature = fake_set_feature
-
+    prompts = {}
     def fake_send(_client, target, prompt, _env):
-        ack_line = prompt.splitlines()[-1]
-        client.timeline[target] = [{"type": "assistant_message", "text": ack_line}]
+        prompts[target] = prompt
+        client.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
         return "queued"
 
     monkeypatch.setattr(tell, "queue_message", fake_send)
-    session = monitor(client, command=("idle", "--codex-plan-mode", "--message", "Run /loose", "--delay", "0"))
+    session = monitor(client, command=("idle", "--codex-plan-mode", "/loose\nFollow the skill.", "--delay", "0"))
     assert perform(session, tmp_path) == 0
-
-    assert feature_calls == [
-        (codex_ok, "plan_mode", True),
-        (codex_fail, "plan_mode", True),
-        (codex_turns_busy, "plan_mode", True),
-        (codex_profile, "plan_mode", True),
-    ]
+    assert prompts[LEAD].startswith("/loose\n")
+    assert prompts[codex_profile].startswith("/loose\n")
+    assert prompts[codex_worker].startswith("Run /loose.\n")
+    assert prompts[claude_agent].startswith("Run /loose.\n")
     report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     by_target = {d["target"]: d for d in report["deliveries"]}
-    assert by_target[codex_ok]["plan_mode"] == "set"
-    assert by_target[codex_fail]["plan_mode"] == "failed: unsupported feature"
-    assert by_target[codex_profile]["plan_mode"] == "set"
+    assert by_target[LEAD]["plan_mode"] == "plugin-requested"
     assert by_target[codex_worker]["plan_mode"] == "preserved-worker-mode"
     assert "plan_mode" not in by_target[claude_agent]
-    assert codex_busy not in by_target
-    assert codex_turns_busy not in by_target
-    skipped_by_id = {entry["agent"]["id"]: entry for entry in report["skipped"]}
-    assert codex_turns_busy in skipped_by_id
-    assert skipped_by_id[codex_turns_busy]["agent"]["status"] == "running"
+
+
+def test_explicit_plan_reset_checks_idle_and_permission_before_touching_one_tab(capsys):
+    client = Daemon(row(LEAD, "idle", provider="codex", options={"plan_mode": True}))
+    calls = []
+
+    def feature(agent, name, value):
+        calls.append((agent, name, value))
+        client.agents[agent]["options"][name] = value
+
+    client.set_agent_feature = feature
+    args = tell.parse_args(["reset-plan-mode", LEAD, "--json"])
+    client.agents[LEAD]["status"] = "closed"
+    with pytest.raises(ValueError, match="fresh idle"):
+        tell.reset_plan_mode(client, args, CALLER)
+    client.agents[LEAD]["status"] = "idle"
+    client.permissions = [{"agentId": LEAD}]
+    with pytest.raises(ValueError, match="permission check"):
+        tell.reset_plan_mode(client, args, CALLER)
+    assert not calls
+    client.permissions = []
+    assert tell.reset_plan_mode(client, args, CALLER) == 0
+    assert calls == [(LEAD, "plan_mode", False)]
+    assert json.loads(capsys.readouterr().out)["plan_mode"] is False
+
+
+def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatch):
+    remote_endpoint = "wss://remote.example.test:7263"
+    closed, became_closed, helper = map(ident, (70, 71, 72))
+    local = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"))
+    remote = [row(REMOTE, "idle"), row(WORKER, "idle", background=True),
+              row(closed, "closed"), row(became_closed, "idle"),
+              row(helper, "idle", labels={"herald.role": "summarizer"})]
+    remote_ack = {}
+
+    def host(label, server_id, endpoint, status="online"):
+        return {"label": label, "serverId": server_id, "targetDescription": endpoint,
+                "enabled": True, "status": status}
+
+    def fake_cli(*argv, env, allow_status_handshake=False):
+        if argv == ("host", "ls"):
+            return [host("remote", "remote-daemon", remote_endpoint),
+                    host("remote-alias", "remote-daemon", remote_endpoint),
+                    host("renamed", "dann-daemon", "wss://dann.example.test:7263"),
+                    host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
+        assert argv[:2] == ("--host", remote_endpoint)
+        command = argv[2:]
+        if command == ("daemon", "status"):
+            assert allow_status_handshake
+            return {"serverId": "remote-daemon", "connectedDaemon": "reachable"}
+        if command == ("ls", "-g", "--background"):
+            return remote
+        if command == ("workspace", "ls"):
+            return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
+        if command == ("permit", "ls"):
+            return []
+        if command[:2] == ("agent", "inspect"):
+            return {"Id": command[2], "Archived": False, "ArchivedAt": None, "PendingPermissions": [],
+                    "Status": "closed" if command[2] == became_closed else "idle"}
+        if command[:2] == ("agent", "logs"):
+            return {"agentId": command[2], "items": remote_ack[command[2]]}
+        raise AssertionError(command)
+
+    monkeypatch.setattr(tell, "paseo_json", fake_cli)
+    monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
+    sent = []
+    def fake_send(client, target, prompt, _env):
+        box = "local-daemon" if client is local else client.server
+        sent.append((box, target))
+        timeline = local.timeline if client is local else remote_ack
+        timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sleeps = {server: [] for server in sweep.monitors}
+    for server, (_, m) in sweep.monitors.items():
+        m.sleep = sleeps[server].append
+    sweep.refresh()
+    assert not sent
+    planned = sweep.report("plan", 0, 0)
+    assert [(box["host"], box["server_id"]) for box in planned["hosts"]] == [
+        ("bigmac", "local-daemon"), ("remote", "remote-daemon")]
+    assert planned["excluded_hosts"][0]["server_id"] == "dann-daemon"
+    sweep.deliver()
+    sweep.deliver()
+    assert set(sent) == {("local-daemon", LEAD), ("local-daemon", SECOND),
+                         ("remote-daemon", REMOTE), ("remote-daemon", WORKER)}
+    assert len(sent) == 4
+    assert sleeps["local-daemon"] == [10]
+    # The stale idle row may be the second candidate and costs a stagger before rechecking.
+    assert sleeps["remote-daemon"] and all(delay == 10 for delay in sleeps["remote-daemon"])
+    assert not sweep.pending()
+    final = sweep.report("complete", 0, 0)
+    assert set(final["acknowledged"]) == {LEAD, SECOND, REMOTE, WORKER}
+    skipped = {row["agent"]["id"] for row in final["skipped"]}
+    assert {closed, became_closed, helper} <= skipped
+
+
+def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monkeypatch):
+    local = Daemon(row(LEAD, "idle"))
+    def cli(*args, env, allow_status_handshake=False):
+        if args == ("host", "ls"):
+            return [{"label": "remote", "serverId": "remote-daemon", "enabled": True,
+                     "status": "online", "targetDescription": "wss://remote.example.test:7263"}]
+        raise tell.DaemonError("unreachable")
+    monkeypatch.setattr(tell, "paseo_json", cli)
+    monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sweep.refresh()
+    d = sweep.report("plan", 0, 0)
+    assert d["plan"][0]["target"]["id"] == LEAD
+    assert d["unavailable_hosts"] == [{"host": "remote", "server_id": "remote-daemon",
+                                       "reason": "refresh failed"}]
+    assert sweep.pending()
+
+
+def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch):
+    endpoint = "wss://remote.example.test:7263"
+    env = {"PASEO_AGENT_ID": CALLER}
+    client = tell.RemoteIdleClient("remote-daemon", endpoint, env)
+    calls = []
+    def fail_ambiguous(argv, **kwargs):
+        calls.append((argv, kwargs["env"]))
+        raise tell.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+    monkeypatch.setattr(tell.subprocess, "run", fail_ambiguous)
+    assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
+    assert calls == [(["paseo", "--host", endpoint, "send", "--no-wait", "--json", "--behavior", "queue",
+                       REMOTE, "--prompt", "sweep prompt"], env)]
+
+
+
+def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_send(monkeypatch):
+    endpoint = "wss://remote.example.test:7263"
+    observed = "wrong-daemon"
+    reads = []
+    def cli(*argv, env, allow_status_handshake=False):
+        reads.append(argv)
+        assert argv[:2] == ("--host", endpoint)
+        if argv[2:] == ("daemon", "status"):
+            assert allow_status_handshake
+            return {"connectedDaemon": "reachable", "serverId": observed}
+        if argv[2:] == ("ls", "-g", "--background"):
+            return [row(REMOTE, "idle")]
+        return []
+
+    monkeypatch.setattr(tell, "paseo_json", cli)
+    monkeypatch.setattr(tell, "queue_message", lambda *_args: pytest.fail("sent to mismatched box"))
+    args = tell.parse_args(["idle", "/loose"])
+    remote = tell.RemoteIdleClient("remote-daemon", endpoint, {})
+    m = tell.Monitor(args, remote, CALLER, server="remote-daemon")
+    with pytest.raises(tell.DaemonError, match="registered server ID"):
+        m.refresh()
+    assert [argv[2:] for argv in reads] == [("daemon", "status")]
+
+    observed = "remote-daemon"
+    m.refresh()
+    assert m.groups[REMOTE] == {REMOTE}
+    observed = "wrong-daemon"
+    with pytest.raises(tell.DaemonError, match="registered server ID"):
+        m.deliver()
+    assert not m.deliveries
+
+
+def test_status_timeout_only_accepts_connected_daemon_handshake(monkeypatch):
+    handshake = {"connectedDaemon": "reachable", "serverId": "remote-daemon"}
+    error = {"error": {"code": "DAEMON_REQUEST_TIMEOUT", "details": handshake}}
+    def fake_run(*_args, **_kwargs):
+        return SimpleNamespace(stdout=json.dumps(error), stderr="", returncode=1)
+
+    monkeypatch.setattr(tell.subprocess, "run", fake_run)
+    assert tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True) == handshake
+    with pytest.raises(tell.DaemonError):
+        tell.paseo_json("daemon", "status", env={})
+    handshake["connectedDaemon"] = "unreachable"
+    with pytest.raises(tell.DaemonError):
+        tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True)
