@@ -5,9 +5,14 @@
 | Host | Plugin | Registry id | Notes |
 |------|--------|---------------|--------|
 | macOS (this machine) | **Resources** | `zedobaia/resources` | Uses `memory_pressure` and Activity Monitor–style footprints. |
+| `mac` | **Vitals** | `tomgrin10/vitals` | Installed `1.0.0` must move to `1.3.1` in the next fork rollout; then verify the registry check is current. |
 | Linux daemons | **Vitals** optional | `tomgrin10/vitals` | Per-agent `/proc` trees; Linux `MemAvailable` is already correct. |
 
-**Do not rely on vitals host RAM % on macOS before [tomgrin10/paseo-vitals#11](https://github.com/tomgrin10/paseo-vitals/pull/11) ships in the registry.** Vitals used Node `os.freemem()` (~99% false critical).
+Vitals `1.0.0` on `mac` uses Node `os.freemem()` and can show about 99% used
+when `memory_pressure -Q` shows about 57%. The macOS fix shipped upstream in
+[tomgrin10/paseo-vitals#19](https://github.com/tomgrin10/paseo-vitals/pull/19)
+and [#22](https://github.com/tomgrin10/paseo-vitals/pull/22); the registry offers
+`1.3.1`. Treat the old reading as stale until that installed plugin is updated.
 
 Pre-launch admission stays **`bin/load-watch admit`** (`vm_stat` reclaimable memory), not either plugin.
 
@@ -15,7 +20,8 @@ Pre-launch admission stays **`bin/load-watch admit`** (`vm_stat` reclaimable mem
 
 ```bash
 paseo plugin add zedobaia/resources   # mac operator default (2026-11-10)
-paseo plugin remove vitals            # if still configured
+paseo plugin update vitals --check --json  # inspect the installed version and target
+paseo plugin update vitals --yes  # during the approved fork rollout on mac
 ```
 
 `config/install.toml`: `paseo-plugin-resources` chosen; `paseo-plugin-vitals` not chosen (mac).
@@ -27,9 +33,15 @@ Updating **Paseo desktop/daemon** (e.g. 0.16 beta in-app) does **not** reinstall
 - `paseo plugin add` / `remove` / `enable` / `disable`
 - `paseo plugin update [id]` after the registry pins a new revision
 
-After vitals #11 merges and the registry publishes a new `tomgrin10/vitals` revision, run `paseo plugin update vitals` on hosts that still use vitals (typically Linux). Mac operators can stay on Resources only.
+During the next approved fork rollout, run the fork-safe plugin updater on each
+host after daemon readiness. It updates non-fork remote plugins and leaves fork
+and local directory plugins to their qualified owner paths; the rollout checklist
+requires a current readback for every installed plugin. On `mac`, update `vitals`
+from `1.0.0` to `1.3.1` and verify `paseo plugin update vitals --check --json`
+reports no pending update. Keep Resources as the Mac RAM reference and
+`load-watch admit` as the launch-admission source.
 
 ## Upstream
 
 - Issue: https://github.com/tomgrin10/paseo-vitals/issues/10
-- PR: https://github.com/tomgrin10/paseo-vitals/pull/11 (maintainer merge; npm/registry bump follows)
+- macOS fixes: https://github.com/tomgrin10/paseo-vitals/pull/19 and https://github.com/tomgrin10/paseo-vitals/pull/22
