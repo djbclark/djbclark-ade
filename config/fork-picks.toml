@@ -139,6 +139,19 @@ order = 40
 notes = "carried until upstream fixes #6640. Landed in build 2 and then lapsed from fork 10 on, because landed:N is history to apply. Commits: 16222ab1f (upstream PR #6643 by tycebot, rebased over #11814) and d565c67bc (full title matching with FIFO for identical dialogs, assuming Pi raises them in call order). On release/fork12-v0.20.0 f02f80f1a both pass build:server, typecheck, lint and 208 focused tests (2026-12-07)."
 
 [[pick]]
+id = "paseo-agent-message-queue-defaults"
+component = "paseo"
+repo = "frdminc/paseo"
+commit = "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
+intent = "default peer agent messages to queue and disable callbacks unless configured"
+targets = ["desktop-build-12", "android-build-12"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12435"
+trial_required = false
+order = 50
+notes = "Fork 12 PR frdminc/paseo#14, exact source commit on release/fork12-v0.20.1-proof4; parent d2b700df. Carries explicit top-level MCP queue support from upstream PR #12431 and configurable agent message/notification defaults from draft PR #12435. Keep carried across fork rebases until upstream includes both behaviors; The listed desktop/android build-12 targets are starting builds; carried selection includes later builds automatically."
+
+[[pick]]
 id = "worktree-setup-sharp-global-libvips"
 component = "paseo"
 repo = "frdminc/paseo"

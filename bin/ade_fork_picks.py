@@ -243,6 +243,18 @@ def status_matches(status: str, wanted: str | None) -> bool:
     return wanted == "all" or status == wanted or status.split(":", 1)[0] == wanted
 
 
+def target_matches(entry: dict[str, Any], target: str) -> bool:
+    """Carried picks persist from each platform's earliest listed build onward."""
+    if target in entry["targets"]:
+        return True
+    if entry["status"] != "carried" or not TARGET_RE.fullmatch(target):
+        return False
+    platform, number = target.rsplit("-build-", 1)
+    return any(platform == listed.rsplit("-build-", 1)[0]
+               and int(number) >= int(listed.rsplit("-build-", 1)[1])
+               for listed in entry["targets"])
+
+
 def apply_order(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(entries, key=lambda e: (("order" not in e), e.get("order", 0), e["_index"]))
 
@@ -434,7 +446,7 @@ def do_apply(registry: Path, forks: Path, target: str, wt: Path, dry_run: bool,
     if not TARGET_RE.match(target):
         raise RegistryError("target must look like PLATFORM-build-N (e.g. desktop-build-2)")
     matching = apply_order([e for e in load_registry(registry, forks)
-                            if e["status"] in ACTIVE and target in e["targets"]])
+                            if e["status"] in ACTIVE and target_matches(e, target)])
     entries: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for entry in matching:
@@ -751,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "list":
             rows = [public(e) for e in apply_order(load_registry(args.registry, args.forks))
                     if (not args.component or e["component"] == args.component)
-                    and (not args.target or args.target in e["targets"])
+                    and (not args.target or target_matches(e, args.target))
                     and status_matches(e["status"], args.status)]
             emit({"schema_version": SCHEMA_VERSION, "picks": rows}, args.json,
                  "\n".join(map(list_line, rows)) or "(no matching picks)")

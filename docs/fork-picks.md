@@ -32,7 +32,11 @@ a pick's `component` is an enrolled component and to find the component's `upstr
 
 Build numbering (operator, 2026-11-22): build 1 is the installed 0.17.1 cutover; the next build is 2.
 
-`carried` means "re-apply on every rebase onto newer upstream until upstream merges it". `queued` and `carried`
+`carried` means "re-apply on every rebase onto newer upstream until upstream merges it".
+For each listed platform, its earliest target build number is the starting build: target-filtered
+`list` and `apply` include the pick in that build and every later numbered build. Other platforms
+are excluded. `queued` and historical statuses retain exact target matching. Holds and trial
+requirements still apply; mark a carried pick `upstreamed` or `dropped` to stop carrying it. `queued` and `carried`
 are the **active** statuses: `list` (default), `apply` and `check-upstream` include them; the other statuses are history.
 
 ## Commands
@@ -49,7 +53,7 @@ bin/ade-fork-picks check-upstream [--component C] [--json]
 **list**: active entries by default; `--status` takes `queued`, `carried`, `landed` (any landed), `landed:N`,
 `landed:main`, `upstreamed`, `dropped` or `all`. Trial and hold entries are marked.
 
-**apply**: cherry-picks the active entries whose targets include T, in `order`, onto the branch checked out in WT, with
+**apply**: cherry-picks the active entries whose targets match T, in `order`, onto the branch checked out in WT, with
 `git cherry-pick -x`.
 
 - Refuses (exit 1, nothing changed) when WT is a dirty tree (untracked files count), is mid merge, rebase,
