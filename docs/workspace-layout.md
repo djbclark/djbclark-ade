@@ -207,11 +207,11 @@ repo, the operator's own new chat and a plain `paseo run` kept Paseo's default n
 created (or next ends a turn, so an install also backfills existing ones) (`agent.create.after`, retried on `agent.turn.after` while the agent has no title); `bin/ade_ws_autoname.py` decides, on
 `bin/ade_ws_names.py` (the builder `ade-worker-run` and `ade-tidy` share). Rules: a window is **default-named when its Paseo
 `title` is null** (or equals the first agent's own title: Paseo's prompt pre-title for a window the app created with a prompt) and is then named `WORKER` for an agent with a parent or an `ade.lead` label, else `LEAD` (`ade.placement`
-overrides: `lead`|`main`, `worker`|`workers`, `other`|`user`; `OTHER` is never guessed); `<repo>` as in item 4 of "Window names", `<work>` the agent's title, short; **a window with any other title (a human's, `ade-worker-run`'s, one already in the scheme, in the current or the 2026-11-13 spelling) is
+overrides: `lead`|`main`, `worker`|`workers`, `other`|`user`; `OTHER` is never guessed); `<repo>` as in item 4 of "Window names" (`bin/ade_ws_autoname.py` and `bin/ade_ws_names.py` currently emit `<KIND> <repo>` with no `<work>` suffix); **a window with any other title (a human's, `ade-worker-run`'s, one already in the scheme, in the current or the 2026-11-13 spelling) is
 never touched**, only the window's first agent names it, and `ade-worker-run` launches (labels `slice` + `ade.lead`) are left to it. `paseo run --new-workspace` creates the window before the agent and
 sends no prompt or label with it, which is why the hook is on the agent, not on `workspace.create.before`. A plugin-made window is
 one more box of its lead: `ade-worker-run` and `ade-tidy` find and count it by ownership evidence like any other.
-The `<work>` phrase follows the shared title policy above, whether it comes from an agent title or an automatic rename.
+When a tab title, manual window rename, or future renamer includes a task-title phrase, that phrase follows the shared title policy above.
 
 ## Renaming
 
