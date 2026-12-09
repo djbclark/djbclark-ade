@@ -1,6 +1,6 @@
 # Central, non-blocking agent questions — implementation plan
 
-Updated 2026-11-17. Status: frontier critique incorporated; implementation is gated on Phase 0 proof, not approved by this document. Queue: Carried 67 in `docs/queue.md`.
+Updated 2026-12-09 (batch intake, C13/D5/F6). Status: frontier critique incorporated; implementation is gated on Phase 0 proof, not approved by this document. Queue: Carried 67 in `docs/queue.md`.
 
 ## A. Operator requirements
 
@@ -52,6 +52,16 @@ C11. Notifications are separate fallible actions: persist wake intent, use only 
 
 C12. Preserve private state, consent/action receipts, writer epochs and dedupe tombstones through backup/restore/schema transitions. Stale restored state must not regain old writer authority. Logs/notifications contain opaque IDs/status rather than question bodies, answers or secrets; document retention and access.
 
+C13. Batch intake, token-efficient by design (operator, 2026-12-09). An agent may submit several questions in one producer call; the interface splits the batch into separate questions. Rules:
+
+- **Envelope only.** A batch is a transport envelope with a stable batch key. The store splits it deterministically (no model call) into one independent question record per item, each with its own question ID, producer key, contextHash, decisionRevision, owner, dependent-action IDs and status. The batch holds no consent and no shared status. Answering, cancelling, withdrawing or rebinding one item never touches its siblings, and an item answered alone releases only its own bound action (C4, C9).
+- **Say shared context once.** The envelope may carry one shared context block (origin, task, PR/head, background). Items reference it by hash, and the store keeps it once. Each item's immutable contextHash still covers the shared block it references, so a change to shared context bumps decisionRevision on every item that uses it (C4). Items stay short: closed question kind, one-line text, short option IDs with labels, one recommendation, and the exact action a yes runs (queue 67 design note).
+- **Compact receipt back.** The producer call returns IDs, revisions and per-item status only. It never echoes question text, options or context. Validation is per item: accepted items persist and hold their dependent actions, rejected items come back with a reason, and one bad item never drops the batch. A retry with the same batch key and per-item producer keys returns the existing questions; a changed payload for an existing key is rejected (C6). Set a maximum item count and bytes per batch and per producer to bound flooding. Over-limit input is rejected whole with a reason, never truncated silently.
+- **Batched return, one wake.** The owner read returns every answered or withdrawn item since its cursor in one compact response, so ten answers cost one read, not ten. Notify the owner once per read window, not once per answer (C11). Each item carries its own answerId and receipt (C8, C9).
+- **Display separately, group as a view.** The dashboard lists every item as its own card and may group or filter by batch, origin, owner or kind. Grouping is a view only. Never merge or de-duplicate items by text or ID (C7), even when two agents ask near-identical questions. The viewer renders no model output: reading and answering cost zero model tokens.
+- **No bulk consent by default.** Explicit Submit stays per item (C3, A2). A bulk "accept all recommendations" control is not built in the first slice. If the operator later wants it, it needs its own ruling and must still write one answer per item, with provenance showing the bulk gesture, and only for the items the operator selected. Never preselect, and never treat the recommendation as an answer.
+- **Format.** Evaluate A2UI (queue 67 research item) or a plain JSON schema for the batch envelope, but the store's per-item records are the contract, not the wire format.
+
 ## D. Provider and scheduling coverage
 
 D1. Record every supported provider/question kind: enqueue attachment/tool-enable gates, immediate return, durable holds, owner read/receipt, busy/idle discovery, source incarnation and handoff. Include informational questions and questions originating outside the selected workspace. Unsupported/unverified cells remain explicit.
@@ -62,11 +72,13 @@ D3. If a required capability needs unavailable/outside-ADE API work, name the de
 
 D4. Until rollout, workers relay decision needs centrally to the lead, continue independent work and hold affected actions. No new worker-local pickers, repeated paid question or recurring model-polling loop.
 
+D5. Batch intake needs a producer path that sends a whole batch in one tool call (C13). Record per provider whether it attaches that tool and whether it returns the compact receipt. A provider that can only ask one question at a time still works, one item per call, with no loss of correctness. It is a token-cost gap, so mark that cell as a limit and don't hide it.
+
 ## E. Phased implementation and exit gates
 
 E1. Phase 0 — before implementation: freeze actual installed signatures plus identity, authority, consent/action state machines, writer/CAS, fencing and producer/scheduling matrix. Resolve the action/receipt crash gap, owner execution fencing, UI provenance and request-incarnation contracts with evidence, not wording alone. The frontier review BLOCKS live dependent-action rollout until these gates are demonstrated.
 
-E2. Phase 1 — after verified exclusive claim transfer: one ADE-hosted enqueue/central-list/Submit/owner-read/receipt slice and one benign receiver-deduplicated action. Enqueue returns immediately with stable IDs/revision/context and persisted hold. Include incarnation binding, CAS, lost enqueue response, notification uncertainty and crash recovery now. Prove an independent step completes before answer while the dependent effect cannot; the explicit answer releases only the bound action, with observable effect/outcome evidence rather than a model assertion. Informational answers need no effect executor; do not broaden this slice to arbitrary privileged actions.
+E2. Phase 1 — after verified exclusive claim transfer: one ADE-hosted enqueue/central-list/Submit/owner-read/receipt slice and one benign receiver-deduplicated action. Enqueue returns immediately with stable IDs/revision/context and persisted hold. Include incarnation binding, CAS, lost enqueue response, notification uncertainty and crash recovery now. Prove an independent step completes before answer while the dependent effect cannot; the explicit answer releases only the bound action, with observable effect/outcome evidence rather than a model assertion. Include one batch of at least three items from one agent in this slice: it must split into three independent questions, with one answered, one cancelled and one left open, and the owner read must return the two settled items together (C13). Informational answers need no effect executor; do not broaden this slice to arbitrary privileged actions.
 
 E3. Phase 2 — two workspaces, actual Pi and each required provider; concurrent clients, restart/reconnect, old owner resuming after transfer, cancellation/rebind races, missing/reused native requests, lost responses and busy-owner wake ambiguity. Acknowledgment loss never authorizes a second effect. Overall completion remains open for unsupported cells.
 
@@ -87,6 +99,8 @@ F3. Cover enqueue committed-but-result-lost retry, mismatched producer key/paylo
 F4. Inject crashes before/after durable answer, remote acceptance and effect/receipt. Reconcile snapshots/history plus receiver outcomes. Demonstrate no blind duplicate effect or stale approval, visible uncertainty and a recovery path. Disclose remaining remote exactly-once limitations rather than infer guarantees from a flag.
 
 F5. Preserve completed work and historical decisions through migration/rollback. Do not store question bodies/answers in public Git or broad notifications. Credential collection remains within the managed credential boundary.
+
+F6. Batch intake (C13): one producer call with several items yields separate, independently held questions. A receipt that echoes no question text. Partial validation failure keeps the valid items. A retry after a lost response returns the same questions, and a changed payload under the same key is rejected. A change to shared context bumps every dependent item's revision. Over-limit batches are rejected whole. One answer, cancel or withdraw never changes a sibling or releases its action. One owner read returns all settled items with one wake. Measure and record the tokens of one batch call against the same questions asked one by one, as dated evidence, not an assumed saving.
 
 ## G. Related work remains separate
 
