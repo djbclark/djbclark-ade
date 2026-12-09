@@ -113,6 +113,16 @@ python3 xhost_scenarios.py --manifest manifest.example.json
 python3 xhost_credentials.py --manifest manifest.example.json --output /path/to/new-private-fixture-dir
 ```
 
+`xhost_controller.py` supplies only the local Linux process-lifecycle primitive:
+it accepts one exact `/var/tmp/approval-failover-<12 hex>` root, checks a
+caller-provided executable SHA-256 pin before starting a foreground argv
+directly (no shell), records the handle through `record_process`, and stops
+only matching records. Cleanup verifies registered loopback ports are closed
+before deleting that exact root. This primitive does not yet bind the scenario
+actions, stage or validate all artifacts, start the ledger/NATS/peer/sink roles,
+or observe the host service/rule/route baseline. It is not a Gate 1 run and
+cannot produce `run_actions` observations or cross-host evidence.
+
 - Bind `run_actions` to the approved fixture controller before attempting a
   cross-host run. The controller must implement the role operations, honor the
   supplied deadlines, and return each action's required observations before
