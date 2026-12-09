@@ -62,8 +62,12 @@ runtime paths are unchanged by this foundation.
    `paseo-local-upgrade`. Verify desktop/CLI/daemon/plugin identities together,
    constrain future and staged upstream installers, preserve quiescence and the
    separately required initial cutover/daemon-interruption authorization.
-   Before accepting each upgraded host, inventory every installed Paseo plugin
-   with `paseo plugin ls --json` and `paseo plugin update --all --check --json`.
+   Before accepting each upgraded host, run plugin commands as that host's
+   daemon/service account with `PASEO_HOME` bound to the daemon's effective
+   `data_root` read from its running supervisor; unset inherited `PASEO_HOST`
+   and `PASEO_AGENT_ID` so the CLI cannot select a different profile. Inventory
+   every installed plugin with `paseo plugin ls --json` and
+   `paseo plugin update --all --check --json`.
    Run `ade-tool-updates --only 30-paseo-plugins --dry-run`, then
    `ade-tool-updates --only 30-paseo-plugins` after daemon readiness. This updates
    non-fork remote plugins; it deliberately does not install a fork's unreviewed

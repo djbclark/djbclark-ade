@@ -1,18 +1,19 @@
-# Paseo host RAM on macOS (2026-11-10)
+# Paseo host RAM on macOS (updated 2026-12-09)
 
 ## Choice
 
 | Host | Plugin | Registry id | Notes |
 |------|--------|---------------|--------|
 | macOS (this machine) | **Resources** | `zedobaia/resources` | Uses `memory_pressure` and Activity Monitor–style footprints. |
-| `mac` | **Vitals** | `tomgrin10/vitals` | Installed `1.0.0` must move to at least `1.3.1` in the next fork rollout; then verify the registry check is current. |
+| `mac` | **Vitals** | `tomgrin10/vitals` | Observed at `1.0.0` on 2026-12-09; move to at least `1.3.1` in the next fork rollout, then verify the registry check is current. |
 | Linux daemons | **Vitals** optional | `tomgrin10/vitals` | Per-agent `/proc` trees; Linux `MemAvailable` is already correct. |
 
 Vitals `1.0.0` on `mac` uses Node `os.freemem()` and can show about 99% used
 when `memory_pressure -Q` shows about 57%. The macOS fix shipped upstream in
 [tomgrin10/paseo-vitals#19](https://github.com/tomgrin10/paseo-vitals/pull/19)
-and [#22](https://github.com/tomgrin10/paseo-vitals/pull/22); the registry offers
-`1.3.1`. Treat the old reading as stale until that installed plugin is updated.
+and [#22](https://github.com/tomgrin10/paseo-vitals/pull/22); the registry offered
+`1.3.1` on 2026-12-09. Treat the old reading as stale until that installed plugin
+is updated.
 
 Pre-launch admission stays **`bin/load-watch admit`** (`vm_stat` reclaimable memory), not either plugin.
 
