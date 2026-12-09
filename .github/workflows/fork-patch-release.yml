@@ -1,0 +1,54 @@
+name: Fork patch release
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+    inputs:
+      component:
+        description: paseo, baton, pr-radar, session-recovery, or all
+        required: false
+        default: all
+        type: string
+permissions:
+  contents: read
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Open patch pull requests and arm auto-merge
+        env:
+          FORK_SYNC_APP_TOKEN: ${{ secrets.FORK_SYNC_APP_TOKEN }}
+          COMPONENT: ${{ github.event.inputs.component || 'all' }}
+        shell: bash
+        run: |
+          set -eu
+          if [ -z "${FORK_SYNC_APP_TOKEN}" ]; then
+            printf '%s\n' '{"status":"held","reason":"github_app_token_required","authorized":false}'
+            exit 1
+          fi
+          case "${COMPONENT}" in
+            all) ids="paseo baton pr-radar session-recovery" ;;
+            paseo|baton|pr-radar|session-recovery) ids="${COMPONENT}" ;;
+            *)
+              printf '%s\n' '{"status":"held","reason":"patch_component_not_enrolled","authorized":false}'
+              exit 1
+              ;;
+          esac
+          export GH_TOKEN="${FORK_SYNC_APP_TOKEN}"
+          unset GITHUB_TOKEN || true
+          export ADE_FORK_APP_TOKEN_CI=1
+          gh auth setup-git
+          rc=0
+          for id in ${ids}; do
+            fork_url="$(python3 -c 'import sys; sys.path.insert(0, "bin"); from ade_forks import load_policy; print({r["id"]: r["fork"] for r in load_policy()}[sys.argv[1]])' "${id}")"
+            work="$(mktemp -d)"
+            git clone --no-tags "${fork_url}" "${work}"
+            if ! bin/ade-fork-sync patch --id "${id}" --workspace "${work}"; then
+              rc=1
+            fi
+          done
+          exit "${rc}"
