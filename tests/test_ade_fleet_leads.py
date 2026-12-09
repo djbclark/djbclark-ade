@@ -482,3 +482,24 @@ def test_coderabbit_hardening_invariants(tmp_path: Path) -> None:
     uc = afl.CoordFleetLeadClient(coord_client=_UnprovClient())  # type: ignore[arg-type]
     assert uc.get_lead("demo") == (0, None, "fleet_leads_not_provisioned")
     assert uc.list_leads() == (None, "fleet_leads_not_provisioned")
+
+    # 6. Pre-Phase-2D daemon returning INVALID without `fleet_leads_v1` degrades to `fleet_leads_not_provisioned`,
+    # whereas an upgraded daemon advertising `fleet_leads_v1` fails closed with `coord_error:INVALID`.
+    class _LegacyInvalidClient:
+        def _call(self, cmd: str, _body: dict[str, Any]):
+            if cmd == "daemon stats":
+                return {"running": True, "connected": True, "release_id": "ff308c6ed7d6"}, None
+            return None, "coord_error:INVALID"
+
+    class _CapableInvalidClient:
+        def _call(self, cmd: str, _body: dict[str, Any]):
+            if cmd == "daemon stats":
+                return {"running": True, "connected": True, "capabilities": ["fleet_leads_v1"]}, None
+            return None, "coord_error:INVALID"
+
+    lc = afl.CoordFleetLeadClient(coord_client=_LegacyInvalidClient())  # type: ignore[arg-type]
+    assert lc.get_lead("demo") == (0, None, "fleet_leads_not_provisioned")
+    assert lc.list_leads() == (None, "fleet_leads_not_provisioned")
+    cc = afl.CoordFleetLeadClient(coord_client=_CapableInvalidClient())  # type: ignore[arg-type]
+    assert cc.get_lead("demo") == (0, None, "coord_error:INVALID")
+    assert cc.list_leads() == (None, "coord_error:INVALID")

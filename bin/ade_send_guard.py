@@ -481,6 +481,72 @@ def _resolve_coord_sock_and_gen(env_map, *, home: Path | None = None) -> tuple[P
     return (default_sock if default_sock.exists() else None), gen, False
 
 
+def _coord_ipc_request(
+    sock_path: Path,
+    command: str,
+    req_input: dict,
+    *,
+    is_explicit: bool,
+) -> tuple[dict | None, str | None]:
+    """Bounded pure-stdlib JSON-line request against a verified local `coord.sock`."""
+    encoded = (json.dumps({"command": command, "input": req_input}, allow_nan=False) + "\n").encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connected = False
+    try:
+        sock.settimeout(1.0)
+        sock.connect(str(sock_path))
+        connected = True
+        sock.sendall(encoded)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 4 * 1024 * 1024:
+                return None, "fleet_coord_response_too_large"
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+    except (FileNotFoundError, ConnectionRefusedError):
+        return (None, "fleet_coord_unavailable") if (is_explicit or connected) else ({"_skip": True}, None)
+    except TimeoutError:
+        return None, "fleet_coord_timeout"
+    except OSError:
+        return (None, "fleet_coord_error") if (is_explicit or connected) else ({"_skip": True}, None)
+    finally:
+        sock.close()
+    raw = b"".join(chunks)
+    line = raw.split(b"\n", 1)[0]
+    if not raw.endswith(b"\n") or not line:
+        return None, "fleet_coord_bad_response"
+    try:
+        data = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "fleet_coord_bad_response"
+    if not isinstance(data, dict) or "ok" not in data:
+        return None, "fleet_coord_bad_response"
+    return data, None
+
+
+def _daemon_lacks_fleet_leads_capability(sock_path: Path) -> bool:
+    """True only when a live running `ade-coord` daemon answers `daemon stats` without `fleet_leads_v1`.
+
+    Pre-Phase-2D daemons (e.g. release ff308c6e) throw `INVALID` from `registry.js`'s default command branch
+    for `fleet lead list`. Probing `daemon stats` distinguishes a healthy pre-Phase-2D daemon (safe to degrade)
+    from an upgraded daemon returning a real `INVALID` error or a broken/unresponsive daemon (must fail closed).
+    """
+    stats_data, stats_err = _coord_ipc_request(sock_path, "daemon stats", {}, is_explicit=True)
+    if stats_err is not None or not isinstance(stats_data, dict) or stats_data.get("ok") is not True:
+        return False
+    res = stats_data.get("result")
+    if not isinstance(res, dict) or res.get("running") is not True:
+        return False
+    caps = res.get("capabilities")
+    return not (isinstance(caps, list) and "fleet_leads_v1" in caps)
+
+
 def _read_fleet_leads(env=None, *, home: Path | None = None) -> tuple[list[dict] | None, str | None]:
     """Bounded pure-stdlib read of `ADE_FLEET_LEADS_V1` via `coord.sock`.
 
@@ -509,47 +575,16 @@ def _read_fleet_leads(env=None, *, home: Path | None = None) -> tuple[list[dict]
     req_input: dict = {}
     if gen is not None:
         req_input["generation"] = gen
-    encoded = (json.dumps({"command": "fleet lead list", "input": req_input}, allow_nan=False) + "\n").encode("utf-8")
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    connected = False
-    try:
-        sock.settimeout(1.0)
-        sock.connect(str(sock_path))
-        connected = True
-        sock.sendall(encoded)
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 4 * 1024 * 1024:
-                return None, "fleet_coord_response_too_large"
-            chunks.append(chunk)
-            if b"\n" in chunk:
-                break
-    except (FileNotFoundError, ConnectionRefusedError):
-        return (None, "fleet_coord_unavailable") if (is_explicit or connected) else ([], None)
-    except TimeoutError:
-        return None, "fleet_coord_timeout"
-    except OSError:
-        return (None, "fleet_coord_error") if (is_explicit or connected) else ([], None)
-    finally:
-        sock.close()
-    raw = b"".join(chunks)
-    line = raw.split(b"\n", 1)[0]
-    if not raw.endswith(b"\n") or not line:
-        return None, "fleet_coord_bad_response"
-    try:
-        data = json.loads(line.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None, "fleet_coord_bad_response"
-    if not isinstance(data, dict) or "ok" not in data:
-        return None, "fleet_coord_bad_response"
+    data, req_err = _coord_ipc_request(sock_path, "fleet lead list", req_input, is_explicit=is_explicit)
+    if req_err is not None:
+        return None, req_err
+    if not isinstance(data, dict) or data.get("_skip"):
+        return [], None
     if not data.get("ok"):
         code = str((data.get("error") or {}).get("code") or "UNKNOWN")
         if code in ("UNKNOWN_COMMAND", "FLEET_NOT_PROVISIONED", "UNSUPPORTED"):
+            return [], None
+        if code == "INVALID" and _daemon_lacks_fleet_leads_capability(sock_path):
             return [], None
         return None, f"fleet_coord_error:{code}"
     res = data.get("result")

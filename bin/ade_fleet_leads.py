@@ -82,10 +82,20 @@ class CoordFleetLeadClient:
             else fleet_state.CoordFleetClient(sock_path=sock_path, timeout_s=timeout_s, home=home, environ=environ)
         )
 
+    def _daemon_lacks_fleet_leads_capability(self) -> bool:
+        """True only when a live running `ade-coord` daemon answers `daemon stats` without `fleet_leads_v1`."""
+        res, err = self._client._call("daemon stats", {})
+        if err is not None or not isinstance(res, dict) or res.get("running") is not True:
+            return False
+        caps = res.get("capabilities")
+        return not (isinstance(caps, list) and "fleet_leads_v1" in caps)
+
     def get_lead(self, repo: str) -> tuple[int, dict[str, Any] | None, str | None]:
         validate_repo_slug(repo)
         res, err = self._client._call("fleet lead get", {"repo": repo})
         if err is not None:
+            if err == "coord_error:INVALID" and self._daemon_lacks_fleet_leads_capability():
+                return 0, None, "fleet_leads_not_provisioned"
             return 0, None, err
         if not isinstance(res, dict):
             return 0, None, "coord_bad_response"
@@ -117,6 +127,8 @@ class CoordFleetLeadClient:
     def list_leads(self) -> tuple[list[dict[str, Any]] | None, str | None]:
         res, err = self._client._call("fleet lead list", {})
         if err is not None:
+            if err == "coord_error:INVALID" and self._daemon_lacks_fleet_leads_capability():
+                return None, "fleet_leads_not_provisioned"
             return None, err
         if not isinstance(res, dict) or not isinstance(res.get("leads"), list):
             return None, "coord_bad_response"

@@ -580,3 +580,94 @@ def test_coderabbit_hardening_unavailable_authority_archived_intermediate_prefix
     fw_res = fw_mod.guarded_lead(A, [str(rsw.bindir / "paseo")])
     assert fw_res == (B, None)
     assert getattr(fw_res, "remote_host", None) == "srv_VPS"
+
+
+def _start_custom_coord_sock(sock_path: Path, handler):
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(8)
+    stop = threading.Event()
+
+    def _serve() -> None:
+        srv.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                raw = buf.split(b"\n", 1)[0].decode("utf-8").strip()
+                if not raw:
+                    continue
+                req = json.loads(raw)
+                resp = handler(req.get("command"), req.get("input") or {})
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        srv.close()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    return stop, t
+
+
+def test_pre_phase2d_daemon_invalid_degrades_while_capable_daemon_fails_closed(rsw):
+    """Live compat fix: pre-Phase-2D daemon returning INVALID without fleet_leads_v1 degrades cleanly;
+    upgraded daemon advertising capabilities=['fleet_leads_v1'] or failing stats still fails closed."""
+    rsw.live(**{A: False})
+    with tempfile.TemporaryDirectory(prefix="fcmp-") as td:
+        tdp = Path(td)
+        # 1. Pre-Phase-2D daemon (e.g. release ff308c6e): INVALID on fleet lead list, healthy stats without capabilities.
+        old_sock = tdp / "old.sock"
+        stop1, t1 = _start_custom_coord_sock(
+            old_sock,
+            lambda cmd, _inp: (
+                {"ok": True, "result": {"running": True, "connected": True, "release_id": "ff308c6ed7d6"}}
+                if cmd == "daemon stats"
+                else {"ok": False, "error": {"code": "INVALID", "message": "Coordination request failed; check safe status"}}
+            ),
+        )
+        # 2. Upgraded Phase-2D daemon advertising fleet_leads_v1 returning INVALID -> MUST fail closed.
+        new_sock = tdp / "new.sock"
+        stop2, t2 = _start_custom_coord_sock(
+            new_sock,
+            lambda cmd, _inp: (
+                {"ok": True, "result": {"running": True, "connected": True, "capabilities": ["fleet_leads_v1"]}}
+                if cmd == "daemon stats"
+                else {"ok": False, "error": {"code": "INVALID", "message": "Coordination request failed; check safe status"}}
+            ),
+        )
+        # 3. Broken daemon where both fleet lead list and daemon stats fail -> MUST fail closed.
+        bad_sock = tdp / "bad.sock"
+        stop3, t3 = _start_custom_coord_sock(
+            bad_sock,
+            lambda _cmd, _inp: {"ok": False, "error": {"code": "INVALID", "message": "broken"}},
+        )
+        try:
+            p_old = rsw.run("send", A, "ack ok", env={"ADE_FLEET_COORD_SOCK": str(old_sock)})
+            assert p_old.returncode == 0
+            assert rsw.sends() == [["send", A, "ack ok"]]
+
+            rsw.log.unlink(missing_ok=True)
+            p_new = rsw.run("send", A, "must refuse", env={"ADE_FLEET_COORD_SOCK": str(new_sock)})
+            assert p_new.returncode == guard.EXIT_REFUSED
+            assert "fleet_coord_error:INVALID" in p_new.stderr
+            assert rsw.sends() == []
+
+            rsw.log.unlink(missing_ok=True)
+            p_bad = rsw.run("send", A, "must refuse", env={"ADE_FLEET_COORD_SOCK": str(bad_sock)})
+            assert p_bad.returncode == guard.EXIT_REFUSED
+            assert "fleet_coord_error:INVALID" in p_bad.stderr
+            assert rsw.sends() == []
+        finally:
+            for st, th in ((stop1, t1), (stop2, t2), (stop3, t3)):
+                st.set()
+                th.join(timeout=2)
+
