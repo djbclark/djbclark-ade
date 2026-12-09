@@ -6212,6 +6212,13 @@ def main(argv: list[str] | None = None) -> int:
             wave_pool_counts: dict[str, int] = {}
             wave_canary_counts: dict[str, int] = {}
             wave_host_reserved: dict[str, int] = {}
+            try:
+                import ade_fleet_state as _fs  # noqa: PLC0415
+
+                _snap_beacons = snap.get("beacons") if isinstance(snap, dict) else getattr(snap, "beacons", None)
+                wave_host_reserved.update(_fs.load_active_pending_leases(_snap_beacons))
+            except Exception:  # noqa: BLE001 - optional anti-herd lease hint never blocks plan
+                pass
             for _k, _c in rows:
                 if _c is not None:
                     wave_pool_counts[_c.service.name] = wave_pool_counts.get(_c.service.name, 0) + 1
