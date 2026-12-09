@@ -1228,6 +1228,8 @@ def test_codex_lifecycle_uses_exact_native_context_pair(tmp_path):
     decision = alc.evaluate_lifecycle(context_tokens=395_440, context_ceiling=475_000)
     assert decision["context"]["pct"] == 83.3
 
+    # Cached Paseo usage must not take precedence over a newer compaction.
+    source["LastUsage"].update(ContextWindowUsedTokens=395_440, ContextWindowMaxTokens=475_000)
     rollout.write_text(known + '{"type":"compacted","payload":{}}\n')
     assert probe() == (None, None)
     rollout.write_text(known + '{"type":"event_msg","payload":{"type":"context_compacted"}}\n')
@@ -1247,7 +1249,8 @@ def test_codex_lifecycle_uses_exact_native_context_pair(tmp_path):
     rollout.symlink_to(unrelated)
     assert probe() == (None, None)
 
-    # New inspect versions can report the paired metrics directly.
+    # New inspect versions can supply both values without a local rollout.
+    rollout.unlink()
     source["LastUsage"].update(ContextWindowUsedTokens=500_001, ContextWindowMaxTokens=500_000)
     assert probe() == (500_001, 500_000)
 

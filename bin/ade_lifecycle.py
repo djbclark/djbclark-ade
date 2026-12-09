@@ -1083,11 +1083,6 @@ def _codex_context(
 ) -> tuple[int | None, int | None]:
     usage = source.get("LastUsage") or source.get("lastUsage")
     usage = usage if isinstance(usage, Mapping) else {}
-    used = usage.get("ContextWindowUsedTokens", usage.get("contextWindowUsedTokens"))
-    maximum = usage.get("ContextWindowMaxTokens", usage.get("contextWindowMaxTokens"))
-    if type(used) is int and used > 0 and type(maximum) is int and maximum > 0:
-        return used, maximum
-
     explicit_window = _context_window(source)
     try:
         snapshot = _context_agent_snapshot(paseo_home, agent_id, "codex")
@@ -1105,12 +1100,22 @@ def _codex_context(
             # directories under it must be regular entries in that trusted root.
             sessions_root = (codex_home / "sessions").resolve(strict=True)
             rollouts = list(sessions_root.glob(f"????/??/??/rollout-*-{session_id}.jsonl"))
-            if len(rollouts) != 1:
+            if len(rollouts) > 1:
                 return None, explicit_window
-            with _open_regular_beneath(sessions_root, rollouts[0].relative_to(sessions_root)) as stream:
-                return _codex_rollout_context(stream, session_id)
+            if rollouts:
+                # The daemon may retain lastUsage across compaction. The local
+                # rollout can invalidate that pair until the next measurement.
+                with _open_regular_beneath(sessions_root, rollouts[0].relative_to(sessions_root)) as stream:
+                    return _codex_rollout_context(stream, session_id)
+    except FileNotFoundError:
+        pass  # No local freshness evidence (e.g. a remote daemon).
     except (OSError, ValueError, RecursionError):
         return None, explicit_window
+
+    used = usage.get("ContextWindowUsedTokens", usage.get("contextWindowUsedTokens"))
+    maximum = usage.get("ContextWindowMaxTokens", usage.get("contextWindowMaxTokens"))
+    if type(used) is int and used > 0 and type(maximum) is int and maximum > 0:
+        return used, maximum
 
     # Older inspect results expose the last input, with cached tokens already
     # included. Report what is known without inventing a model-wide denominator.
