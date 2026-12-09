@@ -441,6 +441,15 @@ describe = "Promote the recorded previous deploy ref, run the readiness `rollbac
 on_fail = "stop"
 
 [[checks]]
+id = "paseo-plugin-updates"
+phase = "post"
+platforms = ["nixos", "macos"]
+mutates = true
+approval = "operator-message"
+describe = "After daemon readiness, run every plugin command as the host daemon/service account with PASEO_HOME bound to the effective host data_root read from its running supervisor; unset inherited PASEO_HOST and PASEO_AGENT_ID. Inventory every installed plugin and its source/revision. Dry-run then run ADE's 30-paseo-plugins updater for non-fork remote plugins. For fork-mapped plugins select the latest qualified version from the configured fork/channel and update through its reviewed owner path; for directory plugins verify the owner's current source/snapshot. Recheck the whole inventory and hold if any plugin is stale or unverifiable. On mac, vitals must be at least 1.3.1 and its update --check must say current. Record per-host receipts; no daemon restart is implied by plugin updates."
+on_fail = "hold"
+
+[[checks]]
 id = "record-result"
 phase = "post"
 platforms = ["nixos", "macos"]
