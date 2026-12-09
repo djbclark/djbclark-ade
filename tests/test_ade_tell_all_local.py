@@ -1468,7 +1468,7 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
         return {"label": label, "serverId": server_id, "targetDescription": endpoint,
                 "enabled": True, "status": status}
 
-    def fake_cli(*argv, env):
+    def fake_cli(*argv, env, allow_status_handshake=False):
         if argv == ("host", "ls"):
             return [host("remote", "remote-daemon", remote_endpoint),
                     host("remote-alias", "remote-daemon", remote_endpoint),
@@ -1476,6 +1476,9 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
                     host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
         assert argv[:2] == ("--host", remote_endpoint)
         command = argv[2:]
+        if command == ("daemon", "status"):
+            assert allow_status_handshake
+            return {"serverId": "remote-daemon", "connectedDaemon": "reachable"}
         if command == ("ls", "-g", "--background"):
             return remote
         if command == ("workspace", "ls"):
@@ -1527,7 +1530,7 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
 
 def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monkeypatch):
     local = Daemon(row(LEAD, "idle"))
-    def cli(*args, env):
+    def cli(*args, env, allow_status_handshake=False):
         if args == ("host", "ls"):
             return [{"label": "remote", "serverId": "remote-daemon", "enabled": True,
                      "status": "online", "targetDescription": "wss://remote.example.test:7263"}]
@@ -1555,3 +1558,51 @@ def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch)
     assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
     assert calls == [(["paseo", "--host", endpoint, "send", "--no-wait", "--json", "--behavior", "queue",
                        REMOTE, "--prompt", "sweep prompt"], env)]
+
+
+
+def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_send(monkeypatch):
+    endpoint = "wss://remote.example.test:7263"
+    observed = "wrong-daemon"
+    reads = []
+    def cli(*argv, env, allow_status_handshake=False):
+        reads.append(argv)
+        assert argv[:2] == ("--host", endpoint)
+        if argv[2:] == ("daemon", "status"):
+            assert allow_status_handshake
+            return {"connectedDaemon": "reachable", "serverId": observed}
+        if argv[2:] == ("ls", "-g", "--background"):
+            return [row(REMOTE, "idle")]
+        return []
+
+    monkeypatch.setattr(tell, "paseo_json", cli)
+    monkeypatch.setattr(tell, "queue_message", lambda *_args: pytest.fail("sent to mismatched box"))
+    args = tell.parse_args(["idle", "/loose"])
+    remote = tell.RemoteIdleClient("remote-daemon", endpoint, {})
+    m = tell.Monitor(args, remote, CALLER, server="remote-daemon")
+    with pytest.raises(tell.DaemonError, match="registered server ID"):
+        m.refresh()
+    assert [argv[2:] for argv in reads] == [("daemon", "status")]
+
+    observed = "remote-daemon"
+    m.refresh()
+    assert m.groups[REMOTE] == {REMOTE}
+    observed = "wrong-daemon"
+    with pytest.raises(tell.DaemonError, match="registered server ID"):
+        m.deliver()
+    assert not m.deliveries
+
+
+def test_status_timeout_only_accepts_connected_daemon_handshake(monkeypatch):
+    handshake = {"connectedDaemon": "reachable", "serverId": "remote-daemon"}
+    error = {"error": {"code": "DAEMON_REQUEST_TIMEOUT", "details": handshake}}
+    def fake_run(*_args, **_kwargs):
+        return SimpleNamespace(stdout=json.dumps(error), stderr="", returncode=1)
+
+    monkeypatch.setattr(tell.subprocess, "run", fake_run)
+    assert tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True) == handshake
+    with pytest.raises(tell.DaemonError):
+        tell.paseo_json("daemon", "status", env={})
+    handshake["connectedDaemon"] = "unreachable"
+    with pytest.raises(tell.DaemonError):
+        tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True)

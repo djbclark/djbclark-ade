@@ -547,13 +547,24 @@ def queue_message(client, target, prompt, env):
     return "send outcome unknown (unconfirmed response)"
 
 
-def paseo_json(*args, env):
+def paseo_json(*args, env, allow_status_handshake=False):
     try:
         result = subprocess.run(["paseo", *args, "--json"], capture_output=True, text=True,
-                                encoding="utf-8", timeout=10, check=True, env=env)
-        return json.loads(result.stdout)
+                                encoding="utf-8", timeout=10, check=False, env=env)
+        payload = json.loads(result.stdout or result.stderr)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise DaemonError("Paseo CLI request did not return usable JSON") from exc
+    if result.returncode == 0:
+        return payload
+
+    # Older daemons may complete the authenticated handshake without answering
+    # the CLI's newer status RPC. The CLI reports that handshake in error.details.
+    error = mapping(mapping(payload).get("error"))
+    details = mapping(error.get("details"))
+    if (allow_status_handshake and error.get("code") == "DAEMON_REQUEST_TIMEOUT"
+            and details.get("connectedDaemon") == "reachable"):
+        return details
+    raise DaemonError("Paseo CLI request failed")
 
 
 class RemoteIdleClient:
@@ -566,6 +577,13 @@ class RemoteIdleClient:
 
     def _read(self, *args):
         return paseo_json("--host", self.endpoint, *args, env=self.env)
+
+    def verify_server(self):
+        observed = paseo_json("--host", self.endpoint, "daemon", "status",
+                              env=self.env, allow_status_handshake=True)
+        if (not isinstance(observed, dict) or observed.get("connectedDaemon") != "reachable"
+                or observed.get("serverId") != self.server):
+            raise DaemonError("live endpoint does not match its registered server ID")
 
     def _rows(self, *args):
         rows = self._read(*args)
@@ -1561,6 +1579,8 @@ class Monitor:
         }
 
     def refresh(self):
+        if self.remote:
+            self.client.verify_server()
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
         caller = self.caller
         scoped = bool(self.args.lead)
@@ -1756,6 +1776,8 @@ class Monitor:
                 continue
             if sent_in_pass > 0 and delay > 0:
                 self.sleep(delay)
+            if self.remote:
+                self.client.verify_server()
             info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
             if info is None:
                 if idle_only:

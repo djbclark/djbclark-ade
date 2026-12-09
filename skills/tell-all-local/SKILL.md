@@ -33,7 +33,8 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
 1. Check quota with `aiuse --available --json` and preview using
    `ade-tell-all-local idle --dry-run --message TEXT --json`. Review
    `plan`, `skipped`, and `unavailable_hosts`. The report includes host labels
-   and server IDs for fleet targets and deliveries.
+   and server IDs. The CLI verifies the live remote server ID against its
+   registration before reading inventory and again before sending.
 2. Internal, plugin and retired helpers are always excluded by structured
    metadata (`internal=true`, `ade.internal`, `baton-writer`, `herald.role`,
    `ade.retired`). Worker metadata affects only `--non-worker`. Each send
