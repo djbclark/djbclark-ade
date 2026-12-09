@@ -1647,7 +1647,8 @@ def _select_fleet_lead_host(
 ) -> tuple[str, str, bool]:
     """Select `(target_host, target_server_id, is_remote)` honoring `.ade/fleet.toml` `lead_host = 'local'`."""
     local_sid = _local_server_id_for_lead(env, home)
-    local_host = (env.get("ADE_LOCAL_HOST") or "").strip() or "local"
+    explicit_host = (env.get("ADE_LOCAL_HOST") or "").strip()
+    local_host = explicit_host or "local"
     repo_lead_host = "auto"
     try:
         fcfg = _load_sibling("ade_fleet_config")
@@ -1661,13 +1662,14 @@ def _select_fleet_lead_host(
             raise EnsureError(f"invalid .ade/fleet.toml in {cwd}: {exc}") from None
         except Exception:  # noqa: BLE001
             pass
-        try:
-            cfg = fcfg.load_fleet_config()
-            detected = cfg.detect_local_host()
-            if detected:
-                local_host = detected
-        except Exception:  # noqa: BLE001
-            pass
+        if not explicit_host:
+            try:
+                cfg = fcfg.load_fleet_config()
+                detected = cfg.detect_local_host()
+                if detected:
+                    local_host = detected
+            except Exception:  # noqa: BLE001
+                pass
 
     if repo_lead_host == "local":
         return local_host, local_sid, False
