@@ -1,6 +1,6 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { EXIT_PLAN_TOOL_NAME } from "./shared/codex-plan-contract.mjs";
+import { EXIT_PLAN_SUMMARY_MAX_LENGTH, EXIT_PLAN_TOOL_NAME } from "./shared/codex-plan-contract.mjs";
 import { createExitPlanModeExecutor, registerAdeCodexPlanServer } from "./server/codex-plan-lib.mjs";
 
 export default function contribute(server: PluginServerContext) {
@@ -13,7 +13,7 @@ export default function contribute(server: PluginServerContext) {
     name: EXIT_PLAN_TOOL_NAME,
     title: "Exit Codex Plan Mode for implementation",
     description:
-      "Disable Codex Plan Mode (plan_mode=false) once all /loose or /steps questions are answered and you are ready to begin implementation. By default, Paseo will automatically start the next implementation turn in normal mode once this planning turn finishes.",
+      `Disable Codex Plan Mode (plan_mode=false) once all /loose or /steps questions are answered and you are ready to implement. Paseo starts the next turn in normal mode by default. Omit summary or provide brief next steps (at most ${EXIT_PLAN_SUMMARY_MAX_LENGTH} UTF-16 code units).`,
     input: z.object({
       resume_implementation: z
         .boolean()
@@ -22,9 +22,9 @@ export default function contribute(server: PluginServerContext) {
         .describe("When true (default), automatically start the implementation turn after this planning turn ends."),
       summary: z
         .string()
-        .max(1200)
+        .max(EXIT_PLAN_SUMMARY_MAX_LENGTH)
         .optional()
-        .describe("Optional short bullet summary of agreed actions to carry into the implementation turn."),
+        .describe(`Optional bullets with agreed next steps for the implementation turn. Maximum ${EXIT_PLAN_SUMMARY_MAX_LENGTH} UTF-16 code units.`),
     }),
     execute: createExitPlanModeExecutor(state),
   });

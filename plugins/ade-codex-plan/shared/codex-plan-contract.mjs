@@ -22,6 +22,7 @@ export const META_CONTINUE = "ade-codex-plan.continue";
 export const META_CONTINUE_SUMMARY = "ade-codex-plan.continueSummary";
 
 export const EXIT_PLAN_TOOL_NAME = "ade_codex_exit_plan_mode";
+export const EXIT_PLAN_SUMMARY_MAX_LENGTH = 1200;
 
 export function formatSlashCommand(name, args) {
   const trimmed = typeof args === "string" ? args.trim() : "";

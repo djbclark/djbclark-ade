@@ -170,6 +170,27 @@ test("ade_codex_exit_plan_mode disables plan_mode and auto-continues once on tur
   assert.equal(calls.filter((c) => c.op === "send").length, 1);
 });
 
+test("exit executor keeps at most 1200 UTF-16 code units without the tool validator", async () => {
+  const atLimit = "a".repeat(1198) + "🙂";
+  for (const summary of [atLimit, `${atLimit}b`]) {
+    const agentState = {
+      id: "summary-agent",
+      provider: "codex",
+      options: { plan_mode: true },
+      metadata: { [META_ACTIVE]: true },
+      pendingPermissions: [],
+    };
+    const { paseo } = makeFakePaseo(agentState);
+    const state = { active: new Set(), pendingContinue: new Map() };
+    const execute = createExitPlanModeExecutor(state);
+
+    await execute({ summary }, { agent: agentState, paseo });
+
+    assert.equal(agentState.metadata[META_CONTINUE_SUMMARY], atLimit);
+    assert.equal(state.pendingContinue.get(agentState.id), atLimit);
+  }
+});
+
 test("ade_codex_exit_plan_mode refuses manual Plan Mode, pendingTurn, and unresolved questions", async () => {
   const state = { active: new Set(), pendingContinue: new Map() };
   const execute = createExitPlanModeExecutor(state);
