@@ -64,9 +64,13 @@ class Decision:
     replaced_by: str = ""  # set on a `pass` that ignored a redirect (ADE_ALLOW_REPLACED_SEND): the successor it skipped
     resumed: str = ""  # set on a `pass` that un-archives the sender's OWN worker: "owner"
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
+    target_server_id: str | None = None  # Phase 2D: cross-host successor server_id for `--host` rewrite
 
     def as_dict(self) -> dict:
-        return {"action": self.action, "target": self.target, "reason": self.reason}
+        out = {"action": self.action, "target": self.target, "reason": self.reason}
+        if self.target_server_id:
+            out["target_server_id"] = self.target_server_id
+        return out
 
 
 
@@ -438,6 +442,85 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         return ""
 
 
+def _read_fleet_leads(env=None, *, home: Path | None = None) -> list[dict]:
+    """Best-effort bounded read of `ADE_FLEET_LEADS_V1` records via `coord.sock` (no-op when coord.sock is absent)."""
+    env_map = os.environ if env is None else env
+    if env_map.get("ADE_FLEET_DISABLE_LEADS", "").strip() == "1":
+        return []
+    eff_home = home
+    if eff_home is None and env_map.get("HOME"):
+        eff_home = Path(env_map["HOME"]).expanduser()
+    try:
+        import ade_fleet_state as _fs  # noqa: PLC0415
+
+        sock = _fs.resolve_coord_sock(home=eff_home, environ=env_map)
+        if sock is None:
+            return []
+        client = _fs.CoordFleetClient(sock_path=sock, timeout_s=1.0, home=eff_home, environ=env_map)
+        res, err = client._call("fleet lead list", {})
+        if err is not None or not isinstance(res, dict) or not isinstance(res.get("leads"), list):
+            return []
+        out: list[dict] = []
+        for item in res["leads"]:
+            if not isinstance(item, dict):
+                continue
+            rec = item.get("record") if isinstance(item.get("record"), dict) else item
+            if isinstance(rec, dict):
+                out.append(rec)
+        return out
+    except Exception:  # noqa: BLE001 - absent/unprovisioned fleet leads store never breaks local sends
+        return []
+
+
+def _check_fleet_lead_fence(
+    target: str,
+    *,
+    env=None,
+    home: Path | None = None,
+    fleet_leads: list[dict] | None = None,
+) -> Decision | None:
+    """Phase 2D (`docs/fleet-load-distribution.md` §XII.E.3):
+    - Refuse/defer (`REFUSE`, exit 4) sends to a lead currently in `state == "transferring"`.
+    - Redirect (`REDIRECT` with `target_server_id`) sends to a predecessor whose lead moved to a successor."""
+    if not isinstance(target, str) or not succ.UUID_RE.fullmatch(target):
+        return None
+    leads = _read_fleet_leads(env, home=home) if fleet_leads is None else fleet_leads
+    if not leads:
+        return None
+    for rec in leads:
+        if not isinstance(rec, dict):
+            continue
+        state = rec.get("state")
+        repo = rec.get("repo") or "?"
+        owner = rec.get("owner") if isinstance(rec.get("owner"), dict) else None
+        pred = rec.get("predecessor") if isinstance(rec.get("predecessor"), dict) else None
+        cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
+        if state == "transferring" and (
+            (owner and owner.get("agent_id") == target)
+            or (pred and pred.get("agent_id") == target)
+        ):
+            cand_host = cand.get("host") if cand else None
+            where = f" to {cand_host}" if cand_host else ""
+            return Decision(
+                REFUSE,
+                target,
+                f"lead {repo} ({target}) is transferring{where}; retry once handoff commits",
+            )
+        if state == "active" and pred and pred.get("agent_id") == target and owner:
+            succ_id = owner.get("agent_id")
+            if isinstance(succ_id, str) and succ.UUID_RE.fullmatch(succ_id) and succ_id != target:
+                srv_id = owner.get("server_id")
+                clean_srv = str(srv_id).strip() if isinstance(srv_id, str) and srv_id.strip() else None
+                host = owner.get("host") or clean_srv or "remote"
+                return Decision(
+                    REDIRECT,
+                    succ_id,
+                    f"lead {repo} handed off from {target} to {succ_id} on {host}",
+                    target_server_id=clean_srv,
+                )
+    return None
+
+
 def _guard_remote(
     target: str,
     *,
@@ -450,14 +533,18 @@ def _guard_remote(
     source: str,
     state_dir: Path | None = None,
     home: Path | None = None,
+    fleet_leads: list[dict] | None = None,
 ) -> Decision:
-    """Guard a `--host <remote_host>` send (CRITICAL-3 / ls-02): inspect the target directly on the remote daemon
-    and fail closed (`REFUSE`, exit 4) if `Archived: true` (unless owned by the sender on the remote daemon or explicitly
-    allowed via `ADE_ALLOW_ARCHIVED_SEND=<id>`) or if remote inspection fails."""
+    """Guard a `--host <remote_host>` send (CRITICAL-3 / ls-02 / Phase 2D): check `ADE_FLEET_LEADS_V1` transferring
+    fences and cross-host redirects, then inspect the target directly on the remote daemon and fail closed (`REFUSE`,
+    exit 4) if `Archived: true` (unless owned by the sender or explicitly allowed) or if remote inspection fails."""
     if target.startswith("-"):
         return Decision(PASS, target, "not an agent id: not guarded")
     if not remote_host:
         return Decision(REFUSE, target, "empty --host selector: refusing remote send fail-closed (ls-02)")
+    lead_dec = _check_fleet_lead_fence(target, env=env, home=home, fleet_leads=fleet_leads)
+    if lead_dec is not None:
+        return lead_dec
     remote_inspect = paseo_inspect(paseo, env=env, remote_host=remote_host)
     try:
         record = _record(remote_inspect, target)
@@ -471,6 +558,10 @@ def _guard_remote(
     if record is None or not isinstance(record.get("Id"), str):
         return Decision(PASS, target, f"unknown to remote paseo {remote_host!r}: not guarded")
     ident = record["Id"]
+    if ident != target:
+        lead_dec2 = _check_fleet_lead_fence(ident, env=env, home=home, fleet_leads=fleet_leads)
+        if lead_dec2 is not None:
+            return lead_dec2
     if record.get("Archived") is True and not (allow is True or allow == ident):
         # Check whether the sender owns this remote worker via remote ade.lead=<lineage> label.
         ls_remote = paseo_ls_label(paseo, env=env, remote_host=remote_host)
@@ -521,6 +612,12 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     (`log_override`, `log_resume`). When `remote_host` is set, checks NATS enrolled authority first and then inspects the
     target on the remote daemon fail-closed (`_guard_remote`, CRITICAL-3 / ls-02)."""
     env = os.environ if env is None else env
+    eff_home = Path(kw["home"]) if kw.get("home") is not None else None
+    fleet_leads = kw.pop("fleet_leads", None)
+    leads = _read_fleet_leads(env, home=eff_home) if fleet_leads is None else fleet_leads
+    lead_dec = _check_fleet_lead_fence(target, env=env, home=eff_home, fleet_leads=leads)
+    if lead_dec is not None:
+        return lead_dec
     message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
     allow = env.get(ALLOW_ENV) or False
     try:
@@ -531,6 +628,9 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             return Decision(REFUSE, target, "enrolled owner id is malformed (not a full agent id): nothing was sent; "
                             "the coordination record needs the operator")
         if enrolled is not None:
+            enrolled_fence = _check_fleet_lead_fence(enrolled, env=env, home=eff_home, fleet_leads=leads)
+            if enrolled_fence is not None:
+                return enrolled_fence
             try:
                 record = paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled)
             except LookupError:
@@ -581,9 +681,19 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             log_path=log_path,
             source=source,
             state_dir=kw.get("state_dir"),
-            home=kw.get("home"),
+            home=eff_home,
+            fleet_leads=leads,
         )
-    inspect_fn = paseo_inspect(paseo, env=env)
+    inspect_fn = _cached(paseo_inspect(paseo, env=env))
+    if leads and not target.startswith("-") and not succ.UUID_RE.fullmatch(target):
+        try:
+            rec = _record(inspect_fn, target)
+        except Exception:  # noqa: BLE001 - Paseo outage falls through to decide() fail-open semantics
+            rec = None
+        if rec is not None and isinstance(rec.get("Id"), str):
+            ident_fence = _check_fleet_lead_fence(rec["Id"], env=env, home=eff_home, fleet_leads=leads)
+            if ident_fence is not None:
+                return ident_fence
     if "find_candidates" not in kw:
         kw["find_candidates"] = lambda rec: lead_of.candidates_hint_for_refusal(
             rec,
@@ -596,6 +706,10 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         )
     d = decide(target, inspect_fn, allow_archived=allow,
                allow_replaced=env.get(ALLOW_REPLACED_ENV) or None, sender=sender or None, ls_label=paseo_ls_label(paseo, env=env), **kw)
+    if leads and d.action == REDIRECT:
+        after_fence = _check_fleet_lead_fence(d.target, env=env, home=eff_home, fleet_leads=leads)
+        if after_fence is not None:
+            return after_fence
     if d.replaced_by:
         log_override(d, log_path, source)
     if d.resumed:

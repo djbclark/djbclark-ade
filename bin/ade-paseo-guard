@@ -3,7 +3,8 @@
 
 Two guards run in the `paseo` CLI path itself, whoever builds the command:
   1. Archived/replaced send guard (docs/archived-send-guard.md): judge `[global opts] [agent] send [opts] TARGET ...`,
-     pass, redirect to successor, or refuse (exit 4). Fails open on its own unexpected errors.
+     pass, redirect to successor (rewriting `--host` on cross-host redirects), or refuse (exit 4). Fails closed (exit 4)
+     on unexpected errors (`docs/fleet-load-distribution.md` §XII.E.3).
   2. Venice.ai launch/update guard (operator ruling 2026-12-07, `bin/ade_venice_guard.py`): judge `run`,
      `agent run|create|update`, and `schedule create|update`; refuse `--env`/`-e` setting `ADE_ALLOW_VENICE` or
      `VENICE_API_KEY`, and refuse `pi/venice/*` / `venice/*` targets unless Dann-exempt or explicitly approved via
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent  # the checkout this script lives in (through any symlink), never the cwd
@@ -23,6 +25,88 @@ sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "claude" / "hooks"))
 EXIT_REFUSED = 4  # same as bin/ade_send_guard.py: the ADE report class for "blocked"
 SHIM_MARKER = b"# ade-paseo-shim:"  # in the first lines of every copy of libexec/agent-bin/paseo
+SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+
+
+def _local_server_id(env=None) -> str | None:
+    """Read local Paseo serverId from `ADE_LOCAL_SERVER_ID` or `~/.paseo/server-id` (or fleet config)."""
+    env_map = os.environ if env is None else env
+    explicit = (env_map.get("ADE_LOCAL_SERVER_ID") or "").strip()
+    if explicit and SERVER_ID_RE.fullmatch(explicit):
+        return explicit
+    home_override = (env_map.get("HOME") or "").strip()
+    base_home = Path(home_override).expanduser() if home_override else Path.home()
+    paseo_home = Path(env_map.get("PASEO_HOME") or (base_home / ".paseo")).expanduser()
+    try:
+        sid = (paseo_home / "server-id").read_text(encoding="utf-8").strip()
+        if sid and SERVER_ID_RE.fullmatch(sid):
+            return sid
+    except OSError:
+        pass
+    try:
+        import ade_fleet_config as _fc  # noqa: PLC0415
+
+        cfg = _fc.load_fleet_config()
+        lname = cfg.detect_local_host()
+        hcfg = cfg.host_by_name(lname) if lname else None
+        if hcfg and hcfg.server_id and SERVER_ID_RE.fullmatch(hcfg.server_id):
+            return hcfg.server_id
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def rewrite_host_flag(args: list[str], target_server_id: str | None, *, local_server_id: str | None) -> list[str]:
+    """Phase 2D (`docs/fleet-load-distribution.md` §XII.E.3): inject/replace `--host <target_server_id>` when
+    redirecting to a remote daemon, or strip `--host` when redirected back to the local daemon.
+    Option-value aware (matches `archived_send_gate`) so operands of value flags are never rewritten."""
+    if not target_server_id:
+        return list(args)
+    if not SERVER_ID_RE.fullmatch(target_server_id):
+        raise ValueError(f"unsafe target_server_id for --host rewrite: {target_server_id!r}")
+    import archived_send_gate as gate  # noqa: PLC0415
+
+    value_opts = set(gate.VALUE_FLAGS) | {"--behavior", "--format", "--home"}
+    out: list[str] = []
+    i = 0
+    replaced = False
+    is_local = bool(local_server_id and target_server_id == local_server_id)
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            out.extend(args[i:])
+            break
+        if tok == "--host":
+            if is_local:
+                i += 2  # strip `--host <val>`
+                continue
+            if not replaced:
+                out.extend(["--host", target_server_id])
+                replaced = True
+            i += 2
+            continue
+        if tok.startswith("--host="):
+            if is_local:
+                i += 1  # strip `--host=<val>`
+                continue
+            if not replaced:
+                out.extend(["--host", target_server_id])
+                replaced = True
+            i += 1
+            continue
+        if tok in value_opts or gate._takes_value(tok):
+            out.append(tok)
+            if i + 1 < len(args):
+                out.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not is_local and not replaced:
+        out = ["--host", target_server_id, *out]
+    return out
 
 
 def is_shim(path) -> bool:
@@ -107,11 +191,18 @@ def run(argv: list[str], env=None) -> int:
                           f"Recheck eligibility for the successor and use bin/ade-revive if it needs revival.",
                           file=sys.stderr)
                     return EXIT_REFUSED
-                print(f"ade-paseo-guard: {target} was replaced by {d.target}; sending to {d.target}", file=sys.stderr)
+                target_srv = getattr(d, "target_server_id", None)
+                if target_srv and not SERVER_ID_RE.fullmatch(str(target_srv)):
+                    print("ade-paseo-guard: refused, nothing was sent: invalid cross-host target_server_id.", file=sys.stderr)
+                    return EXIT_REFUSED
+                where = f" on {target_srv}" if target_srv else ""
+                print(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}", file=sys.stderr)
                 args[idx] = d.target
-    except Exception as exc:  # noqa: BLE001 - send guard fails open on its own bug, never blocks unrelated paseo calls
-        print(f"ade-paseo-guard: {type(exc).__name__}: {exc}; running paseo unguarded", file=sys.stderr)
-        args = list(argv)
+                if target_srv:
+                    args = rewrite_host_flag(args, str(target_srv), local_server_id=_local_server_id(env))
+    except Exception as exc:  # noqa: BLE001 - fail closed (exit 4) on send-guard errors (docs/fleet-load-distribution.md §XII.E.3)
+        print(f"ade-paseo-guard: {type(exc).__name__}: {exc}; failing closed (nothing was sent)", file=sys.stderr)
+        return EXIT_REFUSED
 
     # Venice launch/update guard runs in its own isolated, fail-closed block so it never undoes a send redirect
     # and never imports ade_venice_guard on unrelated send calls that do not mention Venice.
