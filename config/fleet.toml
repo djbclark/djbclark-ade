@@ -19,6 +19,7 @@ max_host_rank_tradeoff = 2
 default_build_os = "same"
 headless_mac_min_battery_pct = 40
 headless_mac_require_ac_for_builds = true
+frontier_nats_ledger = false
 
 [fleet.profiles.interactive]
 admit_per_core = 2.5
