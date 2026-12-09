@@ -510,7 +510,7 @@ def evaluate_handoff_route(
             row = slices[0]
             svc_name = row.get("service")
             if not isinstance(svc_name, str) or not svc_name or not _SAFE_POOL_RE.fullmatch(svc_name):
-                unrouted = all(row.get(key) is None for key in ("service", "agent", "model", "dispatch"))
+                unrouted = all(key in row and row[key] is None for key in ("service", "agent", "model", "dispatch"))
                 why = row.get("why")
                 evaluated.append({
                     "kind": kind,

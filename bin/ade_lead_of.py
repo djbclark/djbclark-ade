@@ -1400,7 +1400,7 @@ def plan_lead_launch(
             raise ValueError("expected one router slice")
         row = slices[0]
         dispatch = row["dispatch"]
-        if dispatch is None and all(row.get(key) is None for key in ("agent", "model", "service")):
+        if dispatch is None and all(row[key] is None for key in ("agent", "model", "service")):
             why = row.get("why")
             detail = " ".join(why.split())[:240] if isinstance(why, str) else ""
             suffix = f" ({detail})" if detail else ""

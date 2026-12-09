@@ -2892,7 +2892,7 @@ class Service:
                 raise ValueError('expected one router slice')
             row = slices[0]
             choice = (row['agent'], row['model'], row['service'])
-            if choice == (None, None, None) and row.get('dispatch') is None:
+            if choice == (None, None, None) and row['dispatch'] is None:
                 why = row.get('why')
                 detail = ' '.join(why.split())[:240] if isinstance(why, str) else ''
                 suffix = f' ({detail})' if detail else ''

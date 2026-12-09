@@ -32,7 +32,9 @@ def _planner_from_map(mapping):
                     "stale": candidate.get("stale", False),
                     "slices": [candidate],
                 }
-        return {"stale": False, "slices": [{"service": None, "why": "no eligible pool"}]}
+        return {"stale": False, "slices": [{
+            "service": None, "agent": None, "model": None, "dispatch": None, "why": "no eligible pool",
+        }]}
     return _plan
 
 
@@ -40,22 +42,28 @@ def _planner_from_map(mapping):
 
 
 @pytest.mark.parametrize(
-    ("stdout", "reason", "detail"),
+    ("payload", "reason", "detail"),
     [
-        ('{"stale": false, "slices": [{"dispatch": null, "service": null, "why": "pool unavailable"}]}',
+        ({"stale": False, "slices": [
+            {"dispatch": None, "service": None, "agent": None, "model": None, "why": "pool unavailable"},
+        ]},
          "no-eligible-successor-route", "pool unavailable"),
-        ('{"stale": true, "slices": []}', "quota-snapshot-stale", None),
-        ('{"stale": "true", "slices": []}', "router-invalid-plan", None),
-        ("not JSON", "router-invalid-plan", None),
+        ({"stale": True, "slices": []}, "quota-snapshot-stale", None),
+        ({"stale": "true", "slices": []}, "router-invalid-plan", None),
+        ({"stale": False, "slices": [{}]}, "router-invalid-plan", None),
+        ({"stale": False, "slices": [{"dispatch": None, "service": None}]}, "router-invalid-plan", None),
+        (None, "router-invalid-plan", None),
     ],
 )
-def test_coordination_route_refusals(stdout, reason, detail):
+def test_coordination_route_refusals(payload, reason, detail):
     result = alc.evaluate_handoff_route(
         "coordination",
         cwd=REPO,
         lead_id="716ecf0f-8dc1-41a4-aa1b-51c013a58a77",
         role="LEAD djbclark-ade",
-        runner=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=stdout),
+        runner=lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload) if payload is not None else "not JSON",
+        ),
         quota_snapshot={"claude": {"remaining": 82.0}},
     )
     assert result["eligible"] is False

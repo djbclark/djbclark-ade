@@ -289,6 +289,7 @@ def test_plan_uses_the_router_flags_verbatim():
     (_plan_json(None, service=None, agent=None, model=None, why="all judgment pools below floor"), 0,
      "no eligible lead route.*all judgment pools below floor"),
     (_plan_json(None, service="claude"), 0, "evidence malformed"),
+    ('{"stale": false, "slices": [{"dispatch": null}]}', 0, "evidence malformed"),
     ('{"stale": false, "slices": []}', 0, "evidence malformed"),
     ("not json", 0, "evidence malformed"),
     ("", 1, "router plan failed"),

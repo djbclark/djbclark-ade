@@ -274,6 +274,8 @@ def setup(tmp_path):
         {'agent': None, 'model': None, 'service': None, 'dispatch': None, 'why': 'pool is exhausted'}
     ]}), 'no eligible successor route.*pool is exhausted'),
     ('{"stale": false, "slices": [{}]}', 'handoff router evidence malformed'),
+    ('{"stale": false, "slices": [{"agent": null, "model": null, "service": null}]}',
+     'handoff router evidence malformed'),
     ('not JSON', 'handoff router evidence malformed'),
 ])
 def test_route_successor_distinguishes_refusals(setup, payload, diagnostic):
