@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.0",
+    "@juicesharp/rpiv-ask-user-question": "2.16.0"
+  }
+}
