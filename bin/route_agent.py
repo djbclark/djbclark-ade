@@ -6245,6 +6245,10 @@ def main(argv: list[str] | None = None) -> int:
                         "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
                         "rank": alt_svc.rank_for(k),
                     })
+                _cwd_raw = getattr(args, "cwd", None)
+                _repo_slug = override_repo_of(args) or (
+                    Path(_cwd_raw).expanduser().name if isinstance(_cwd_raw, str) and _cwd_raw.strip() else None
+                )
                 hp = _fr.select_host_for_slice(
                     kind=k,
                     ranked_candidates=cands,
@@ -6255,6 +6259,7 @@ def main(argv: list[str] | None = None) -> int:
                     mcp_profile=getattr(args, "mcp", None),
                     online_server_ids=online_ids,
                     extra_reserved_by_host=wave_host_reserved,
+                    repo_name=_repo_slug,
                 )
                 fleet_placements[i] = hp
                 if hp.target_host:

@@ -655,3 +655,37 @@ def test_read_provider_catalog_cached_splits_comma_separated_modes_and_thinking_
     assert cat["provider_catalogs"]["pi"]["modes"] == []
 
 
+def test_scan_warm_repos_and_beacon_inclusion(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "djbclark-ade" / ".git").mkdir(parents=True)
+    (src / "tendcf" / ".git").mkdir(parents=True)
+    (src / "tendcf-slice-wt" / ".git").mkdir(parents=True)  # excluded *-wt worktree
+    (src / "plain-dir").mkdir()  # no .git -> excluded
+    (src / ".hidden" / ".git").mkdir(parents=True)  # hidden -> excluded
+
+    repos = lwf.scan_warm_repos(["~/src"], home=tmp_path)
+    assert repos == ["djbclark-ade", "tendcf"]
+
+    beacon = lwf.build_beacon(
+        profile={"host": "bigmac", "profile": "headless", "interactive": False, "max_agents": 16, "host_entry": {"repo_roots": ["~/src"]}},
+        load1=1.0,
+        cores=10,
+        mem_total_mb=65536.0,
+        mem_avail_mb=32000.0,
+        churn_pages_s=0.0,
+        pageins_s=0.0,
+        swapins_s=0.0,
+        running_agents=1,
+        reserved_agents=0,
+        active_frontier_agents=[],
+        catalog={},
+        cgroup_mem=None,
+        power={"on_ac_power": True, "battery_pct": 100},
+        now_ts=1_700_000_000.0,
+        home=tmp_path,
+    )
+    assert beacon["warm_repos"] == ["djbclark-ade", "tendcf"]
+
+
+

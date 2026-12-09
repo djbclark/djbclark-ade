@@ -38,6 +38,10 @@ DEFAULT_STALE_S = 90.0
 DEFAULT_FUTURE_SKEW_S = 10.0
 DEFAULT_MAX_RANK_TRADEOFF = 2
 RANK_BOUNDED_KINDS = frozenset({"judgment", "code", "research", "ui-automation"})
+HEAVY_CAPS = frozenset({"xcode", "swift", "browser", "tart", "apple-container"})
+BACKGROUND_LINUX_KINDS = frozenset({"bulk", "mechanical", "research", "code", "lead"})
+ABS_MEM_SATURATION_MB = 16384.0
+WARM_REPO_BONUS = 0.20
 
 
 @dataclass
@@ -299,12 +303,29 @@ def _beacon_age_ok(beacon: dict[str, Any], now_ts: float, stale_s: float, skew_s
     return True, "ok"
 
 
+def _has_warm_repo(beacon: dict[str, Any], repo_name: str | None) -> bool:
+    if not repo_name or not isinstance(repo_name, str):
+        return False
+    target = repo_name.strip().lower()
+    if not target:
+        return False
+    raw = beacon.get("warm_repos")
+    if not isinstance(raw, list):
+        return False
+    for item in raw:
+        if isinstance(item, str) and item.strip().lower() == target:
+            return True
+    return False
+
+
 def _capacity_score(
     beacon: dict[str, Any],
     host_cfg: dict[str, Any],
     *,
     warm_repo: bool = False,
     extra_reserved: int = 0,
+    kind: str | None = None,
+    required_caps: list[str] | None = None,
 ) -> float:
     b_max = _safe_int(beacon.get("max_agents"))
     h_max = _safe_int(host_cfg.get("max_agents_headless"), 10) or 10
@@ -318,14 +339,73 @@ def _capacity_score(
     free_ratio = max(0.0, (max_a - used_a) / max_a)
 
     lpc = _safe_float(beacon.get("load1_per_core"), 0.0) or 0.0
-    load_headroom = max(0.0, min(1.0, (5.0 - lpc) / 5.0))
-
-    mem_avail = _safe_float(beacon.get("mem_avail_mb"), 0.0) or 0.0
     cap_gb = _safe_float(host_cfg.get("memory_cap_gb"), 16.0) or 16.0
-    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
-    mem_headroom = max(0.0, min(1.0, mem_avail / mem_total))
+    host_os = str(host_cfg.get("os") or beacon.get("os") or "").lower()
+    is_interactive = bool(beacon.get("interactive") is True or beacon.get("profile") == "interactive")
+    load_limit = _safe_float(beacon.get("admit_per_core"))
+    if load_limit is None or load_limit <= 0:
+        if is_interactive:
+            load_limit = 2.5
+        elif host_os == "macos" and cap_gb >= 32.0:
+            load_limit = 6.0
+        else:
+            load_limit = 5.0
+    load_headroom = max(0.0, min(1.0, (load_limit - lpc) / load_limit))
 
-    return round(free_ratio * 2.0 + load_headroom * 1.0 + mem_headroom * 1.0 + (0.5 if warm_repo else 0.0), 4)
+    raw_mem_avail = _safe_float(beacon.get("mem_avail_mb"))
+    mem_avail = raw_mem_avail if raw_mem_avail is not None else 0.0
+    mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
+
+    slice_max = _safe_float(beacon.get("slice_mem_max_mb"))
+    slice_used = _safe_float(beacon.get("slice_non_reclaimable_mb"))
+    eff_avail = mem_avail
+    eff_total = mem_total
+    if slice_max is not None and slice_max > 0:
+        eff_total = max(1024.0, min(mem_total, slice_max))
+        if slice_used is not None and slice_used >= 0:
+            slice_avail = max(0.0, slice_max - slice_used)
+            eff_avail = min(eff_avail, slice_avail) if raw_mem_avail is not None else slice_avail
+
+    mem_ratio = max(0.0, min(1.0, eff_avail / eff_total))
+    mem_abs = max(0.0, min(1.0, eff_avail / ABS_MEM_SATURATION_MB))
+    mem_headroom = 0.4 * mem_ratio + 0.6 * mem_abs
+
+    pressure_penalty = 0.0
+    churn = _safe_float(beacon.get("compressor_churn_pages_s"), 0.0) or 0.0
+    if churn > 5000.0:
+        pressure_penalty += min(0.35, 0.35 * (churn - 5000.0) / 25000.0)
+    pageins = _safe_float(beacon.get("pageins_s"), 0.0) or 0.0
+    if pageins > 1000.0:
+        pressure_penalty += min(0.25, 0.25 * (pageins - 1000.0) / 3000.0)
+    swapins = _safe_float(beacon.get("swapins_s"), 0.0) or 0.0
+    if swapins > 50.0:
+        pressure_penalty += min(0.25, 0.25 * (swapins - 50.0) / 250.0)
+    psi_full = _safe_float(beacon.get("slice_psi_full_avg10"), 0.0) or 0.0
+    if psi_full > 5.0:
+        pressure_penalty += min(0.50, 0.50 * (psi_full - 5.0) / 45.0)
+    pressure_penalty = min(0.75, pressure_penalty)
+
+    affinity_bonus = 0.0
+    req_cap_set = {c.strip().lower() for c in (required_caps or []) if isinstance(c, str) and c.strip()}
+    if req_cap_set & HEAVY_CAPS and cap_gb >= 32.0:
+        affinity_bonus = 0.25
+    elif (
+        kind in BACKGROUND_LINUX_KINDS
+        and not req_cap_set
+        and host_os == "linux"
+        and not host_cfg.get("interactive_candidate")
+    ):
+        affinity_bonus = 0.15
+
+    score = (
+        free_ratio * 2.0
+        + load_headroom * 1.0
+        + mem_headroom * 1.0
+        + (WARM_REPO_BONUS if warm_repo else 0.0)
+        + affinity_bonus
+        - pressure_penalty
+    )
+    return round(score, 4)
 
 
 _CLAUDE_CLI_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable"})
@@ -568,6 +648,7 @@ def select_host_for_slice(
     mcp_profile: str | None = None,
     online_server_ids: set[str] | None = None,
     extra_reserved_by_host: dict[str, int] | None = None,
+    repo_name: str | None = None,
     now_ts: float | None = None,
 ) -> HostPlacement:
     """Jointly pick `(service, host)` honoring frontier pool primacy and `max_host_rank_tradeoff`."""
@@ -642,7 +723,14 @@ def select_host_for_slice(
             if not ok_p:
                 rejected.setdefault(hcfg["name"], []).append(why_p)
                 continue
-            cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))
+            cap = _capacity_score(
+                beacon,
+                hcfg,
+                warm_repo=_has_warm_repo(beacon, repo_name),
+                extra_reserved=extra_map.get(hcfg["name"], 0),
+                kind=kind,
+                required_caps=required_caps,
+            )
             (t1 if tier == "non-interactive" else t2).append((cap, hcfg, beacon))
         if t1:
             t1.sort(key=lambda x: (-x[0], x[1]["name"]))
@@ -704,7 +792,14 @@ def select_host_for_slice(
             )
             if not ok_p:
                 continue
-            cap = _capacity_score(beacon, hcfg, extra_reserved=extra_map.get(hcfg["name"], 0))
+            cap = _capacity_score(
+                beacon,
+                hcfg,
+                warm_repo=_has_warm_repo(beacon, repo_name),
+                extra_reserved=extra_map.get(hcfg["name"], 0),
+                kind=kind,
+                required_caps=required_caps,
+            )
             entry = (plan_order, rank, -cap, cand, hcfg)
             (tier1_pairs if tier == "non-interactive" else tier2_pairs).append(entry)
 
