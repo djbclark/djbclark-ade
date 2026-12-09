@@ -963,6 +963,8 @@ def build_beacon(
     catalog: dict[str, Any],
     cgroup_mem: dict[str, float | None] | None,
     power: dict[str, Any],
+    running_agent_ids: list[str] | None = None,
+    agent_census_ts_ms: int | None = None,
     now_ts: float | None = None,
     home: Path | None = None,
 ) -> dict[str, Any]:
@@ -1018,6 +1020,11 @@ def build_beacon(
         }
 
     warm_repos = scan_warm_repos(host_entry.get("repo_roots") or [], home=home)
+    clean_running_ids = [
+        str(x).strip()
+        for x in (running_agent_ids or [])
+        if isinstance(x, str) and x.strip()
+    ][:32]
 
     return {
         "schema_version": BEACON_SCHEMA_VERSION,
@@ -1027,6 +1034,7 @@ def build_beacon(
         "arch": arch,
         "ts": _utc_iso(t),
         "ts_epoch": round(t, 3),
+        "agent_census_ts_ms": int(agent_census_ts_ms) if agent_census_ts_ms is not None else None,
         "interactive": bool(profile.get("interactive")),
         "profile": profile.get("profile", "default"),
         "wake_clamped": bool(profile.get("wake_clamped")),
@@ -1045,6 +1053,7 @@ def build_beacon(
         "on_ac_power": power.get("on_ac_power"),
         "battery_pct": power.get("battery_pct"),
         "running_agents": running_agents,
+        "running_agent_ids": clean_running_ids,
         "reserved_agents": reserved_agents,
         "max_agents": max_agents,
         "test_slots_used": test_used,
