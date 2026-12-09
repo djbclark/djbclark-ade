@@ -92,17 +92,20 @@ branch or manual dispatch, plus foundation tests when present. No cron, model,
 or token installation is enabled there.
 
 `.github/workflows/fork-patch-release.yml` is the daily and manual patch job.
-It runs only when the selected ref is the repository default branch, checks
-that branch out with credentials persistence off, and mints a one-hour
-installation token on each run from `FORK_SYNC_APP_CLIENT_ID` and
-`FORK_SYNC_APP_PRIVATE_KEY`. The minted token is `GH_TOKEN`; the job unsets
-`GITHUB_TOKEN`. Each cloned fork gets a git identity before the merge commit.
-A missing key, a conflict, or a base branch with no required check fails the
-job. A release that is not a patch exits skipped and does not push. The job
-does not install or activate the resulting build. The App is provisioned
-outside this repository and installed on `frdminc` for `paseo`, `paseo-baton`,
-`paseo-plugins-omercnet`, and `paseo-session-recovery`. Until those credentials
-exist the scheduled job fails closed.
+The job uses the `fork-sync` environment. `FORK_SYNC_APP_PRIVATE_KEY` is an
+environment secret, and `FORK_SYNC_APP_CLIENT_ID` is an environment variable.
+The environment's deployment branches are the default branch only, the same
+rule as `merge-gate`. A repository secret of that name would be readable by
+any dispatched workflow, so the key is not stored as one. The default-branch
+file also checks that branch out with credentials persistence off and mints a
+one-hour installation token on each run. The minted token is `GH_TOKEN`; the
+job unsets `GITHUB_TOKEN`. Each cloned fork gets a git identity before the
+merge commit. A missing key, a conflict, or a base branch with no required
+check fails the job. A release that is not a patch exits skipped and does not
+push. The job does not install or activate the resulting build. The App is
+provisioned outside this repository and installed on `frdminc` for `paseo`,
+`paseo-baton`, `paseo-plugins-omercnet`, and `paseo-session-recovery`. Until
+the environment and those credentials exist the job fails closed.
 
 Primary documentation: [Git push](https://git-scm.com/docs/git-push),
 [GitHub triggering workflows](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).

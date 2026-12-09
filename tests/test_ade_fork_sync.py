@@ -443,6 +443,7 @@ def test_apply_cli_stays_held(capsys):
 
 def test_patch_workflow_binds_default_branch_and_mints_a_token():
     text = (Path(__file__).resolve().parents[1] / '.github/workflows/fork-patch-release.yml').read_text()
+    assert "environment: fork-sync" in text
     assert "github.event.repository.default_branch" in text
     assert "persist-credentials: false" in text
     assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in text
@@ -451,6 +452,9 @@ def test_patch_workflow_binds_default_branch_and_mints_a_token():
     assert "FORK_SYNC_APP_TOKEN" not in text
     assert "user.email" in text
     assert "setup-python@" not in text
+    doc = (Path(__file__).resolve().parents[1] / "docs/fork-sync.md").read_text()
+    assert "environment secret" in doc
+    assert "not stored as one" in doc
 
 
 def test_patch_ci_authority_rejects_actions_token(monkeypatch):
