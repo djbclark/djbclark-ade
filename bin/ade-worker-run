@@ -2468,7 +2468,9 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             local_lease.stop_uncertain()
         if lock is not None:
             lock.close()
-    out = {"agentId": agent_id, "spawnedAtMs": spawned_at_ms, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
+    out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
+    if opts.on_behalf_of_lead:
+        out["spawnedAtMs"] = spawned_at_ms
     if lead_role and coord_mod is not None and coord_msg_id:
         try:
             assign_res = coord_mod.assign_worker(
