@@ -605,6 +605,85 @@ def test_auto_frontier_pins_local_without_nats_ledger_and_routes_remote_with_nat
     assert f"--target-host {sl2['target_host']}" in (sl2["dispatch"] or "")
 
 
+def test_capacity_score_effective_ram_cgroup_and_pressure_penalties() -> None:
+    # Same ~19% RAM ratio, but bigmac (12 GiB free) must strongly outscore mac (3 GiB free).
+    bigmac_cfg = {"name": "bigmac", "os": "macos", "memory_cap_gb": 64, "max_agents_headless": 16}
+    mac_cfg = {"name": "mac", "os": "macos", "memory_cap_gb": 16, "max_agents_headless": 16}
+    bigmac_b = {"max_agents": 16, "running_agents": 0, "load1_per_core": 0.5, "mem_avail_mb": 12288, "mem_total_mb": 65536}
+    mac_b = {"max_agents": 16, "running_agents": 0, "load1_per_core": 0.5, "mem_avail_mb": 3072, "mem_total_mb": 16384}
+    assert afr._capacity_score(bigmac_b, bigmac_cfg) > afr._capacity_score(mac_b, mac_cfg) + 0.25
+
+    # Linux cgroup v2 slice cap constrains effective available RAM even if host mem_avail_mb is high.
+    vps_cfg = {"name": "vps-hub", "os": "linux", "memory_cap_gb": 24, "max_agents_headless": 12}
+    vps_open = {"max_agents": 12, "running_agents": 0, "load1_per_core": 0.5, "mem_avail_mb": 16000, "mem_total_mb": 24576}
+    vps_tight = {
+        **vps_open,
+        "slice_mem_max_mb": 18432,
+        "slice_non_reclaimable_mb": 17408,  # only 1 GiB left inside agents.slice!
+        "slice_psi_full_avg10": 25.0,
+    }
+    assert afr._capacity_score(vps_open, vps_cfg) > afr._capacity_score(vps_tight, vps_cfg) + 0.5
+
+    # macOS compressor churn / pageins / swapins penalize host score.
+    mac_thrashing = {
+        **bigmac_b,
+        "compressor_churn_pages_s": 25000.0,
+        "pageins_s": 3500.0,
+        "swapins_s": 200.0,
+    }
+    assert afr._capacity_score(bigmac_b, bigmac_cfg) > afr._capacity_score(mac_thrashing, bigmac_cfg) + 0.5
+
+
+def test_warm_repo_locality_and_hybrid_affinity_selection() -> None:
+    now_ts = 1_700_000_000.0
+    # 1. Equal capacity between mac and vps-hub: warm_repo on mac wins for that repo!
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    snap["beacons"]["mac"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": ["tendcf"]})
+    snap["beacons"]["vps-hub"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": []})
+    cands = [{"service": "codex", "provider": "codex", "model": "gpt-6.2-sol", "rank": 1}]
+    hp_warm = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        repo_name="tendcf",
+        now_ts=now_ts,
+    )
+    assert hp_warm.target_host == "mac"
+
+    # 2. Without warm_repo, hybrid affinity prefers headless Linux vps-hub over mac on equal capacity.
+    hp_bg = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="bigmac",
+        caller_os="macos",
+        online_server_ids={"srv_mac", "srv_vps"},
+        repo_name="other-repo",
+        now_ts=now_ts,
+    )
+    assert hp_bg.target_host == "vps-hub"
+
+    # 3. With interactive_host="none", heavy xcode cap prefers 64 GiB headless bigmac over 16 GiB mac!
+    snap2 = _make_snapshot(interactive_host="none", now_ts=now_ts)
+    snap2["beacons"]["bigmac"].update({"running_agents": 1, "max_agents": 16, "load1_per_core": 0.5, "mem_avail_mb": 12000, "mem_total_mb": 65536})
+    snap2["beacons"]["mac"].update({"running_agents": 1, "max_agents": 16, "load1_per_core": 0.5, "mem_avail_mb": 12000, "mem_total_mb": 16384})
+    hp_heavy = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=cands,
+        snapshot=snap2,
+        caller_host="mac",
+        caller_os="macos",
+        required_caps=["xcode"],
+        online_server_ids={"srv_bigmac", "srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert hp_heavy.target_host == "bigmac"
+
+
+
 
 
 

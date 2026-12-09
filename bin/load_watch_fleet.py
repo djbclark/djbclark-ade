@@ -899,6 +899,48 @@ def _count_bg_slots(home: Path | None = None) -> tuple[int, int]:
     return test_used, gradle_used
 
 
+def scan_warm_repos(
+    repo_roots: list[str] | tuple[str, ...],
+    *,
+    home: Path | None = None,
+    limit: int = 64,
+) -> list[str]:
+    """Return sorted git repo basenames present directly under configured repo_roots (excludes *-wt)."""
+    if not repo_roots or limit <= 0:
+        return []
+    base_home = Path.home() if home is None else Path(home)
+    found: set[str] = set()
+    for raw_root in repo_roots:
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            continue
+        s = raw_root.strip()
+        if s == "~":
+            root = base_home
+        elif s.startswith("~/"):
+            root = base_home / s[2:]
+        else:
+            root = Path(s)
+        try:
+            if not root.is_dir():
+                continue
+            with os.scandir(root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name or name.startswith(".") or name.endswith("-wt"):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        git_marker = Path(entry.path) / ".git"
+                        if git_marker.exists():
+                            found.add(name)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return sorted(found)[:limit]
+
+
 def build_beacon(
     *,
     profile: dict[str, Any],
@@ -969,6 +1011,8 @@ def build_beacon(
             "interactive_host": str(istate.get("interactive_host") or ""),
         }
 
+    warm_repos = scan_warm_repos(host_entry.get("repo_roots") or [], home=home)
+
     return {
         "schema_version": BEACON_SCHEMA_VERSION,
         "host": profile["host"],
@@ -1005,6 +1049,7 @@ def build_beacon(
         "providers_available": list(catalog.get("providers_available") or []),
         "mcp_profiles": list(catalog.get("mcp_profiles") or []),
         "provider_catalogs": dict(catalog.get("provider_catalogs") or {}),
+        "warm_repos": warm_repos,
         "admit_workers_ok": len(worker_refused) == 0,
         "admit_builds_ok": len(build_refused) == 0,
         "refused_reasons": all_refused,
