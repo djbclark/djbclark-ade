@@ -24,7 +24,9 @@ import xhost_preflight as xp
 
 
 FIXTURE_RE = re.compile(r"approval-failover-[0-9a-f]{12}\Z")
+ROLE_IDS = frozenset(("A", "B", "C", "W"))
 PORTS = range(20000, 32001)
+IS_LINUX = sys.platform == "linux"
 
 
 def _digest(path: Path) -> str:
@@ -45,7 +47,7 @@ class LocalFixtureController:
     """Own processes and ports for a single isolated Linux fixture directory."""
 
     def __init__(self, fixture_id: str, root: str | os.PathLike[str]):
-        if sys.platform != "linux":
+        if not IS_LINUX:
             raise RuntimeError("local fixture controller requires Linux")
         if not isinstance(fixture_id, str) or not FIXTURE_RE.fullmatch(fixture_id):
             raise ValueError("invalid fixture id")
@@ -70,7 +72,7 @@ class LocalFixtureController:
     def _assert_root(self) -> None:
         if self.root.is_symlink() or not self.root.is_dir():
             raise RuntimeError("fixture root is missing or not a directory")
-        if self.root.resolve(strict=True) != self.root:
+        if self.root.resolve(strict=True) != self.root.parent.resolve(strict=True) / self.fixture_id:
             raise RuntimeError("fixture root path is not canonical")
         if self.root.stat().st_uid != os.getuid() or self.root.stat().st_mode & 0o077:
             raise PermissionError("fixture root ownership or mode is unsafe")
@@ -135,6 +137,8 @@ class LocalFixtureController:
             raise PermissionError("process record directory ownership or mode is unsafe")
         if not name.isidentifier() or not isinstance(role, str) or not role.isidentifier():
             raise ValueError("invalid process identity")
+        if (self.pid_dir / f"{name}.json").exists() or (self.pid_dir / f"{name}.json").is_symlink():
+            raise FileExistsError("process name already has a record")
         if (not isinstance(argv, list) or not argv or any(not isinstance(x, str) for x in argv)
                 or self.fixture_id not in argv):
             raise ValueError("argv must name this fixture id")
@@ -180,6 +184,53 @@ class LocalFixtureController:
         self._write_ports(registered + ports)
         return record
 
+    def start_roles(self, specifications: dict[str, list[dict]]) -> dict[str, list[dict]]:
+        """Start explicitly pinned processes grouped by fixture role.
+
+        Each entry has exactly ``name``, ``argv``, ``executable_sha256`` and
+        optional ``ports``. A later startup failure stops earlier owned
+        processes but retains the fixture directory and records for diagnosis.
+        """
+        if not isinstance(specifications, dict) or not specifications:
+            raise ValueError("role process specifications must be a non-empty object")
+        if set(specifications) - ROLE_IDS:
+            raise ValueError("unknown fixture role")
+        names = set()
+        ports = set()
+        for role, entries in specifications.items():
+            if not isinstance(entries, list) or not entries:
+                raise ValueError("each fixture role needs at least one process")
+            for entry in entries:
+                if (not isinstance(entry, dict)
+                        or set(entry) not in ({"name", "argv", "executable_sha256"},
+                                              {"name", "argv", "executable_sha256", "ports"})):
+                    raise ValueError("invalid role process specification")
+                name = entry["name"]
+                if not isinstance(name, str) or not name.isidentifier() or name in names:
+                    raise ValueError("role process names must be unique identifiers")
+                names.add(name)
+                entry_ports = entry.get("ports", [])
+                if (not isinstance(entry_ports, list)
+                        or any(type(p) is not int or p not in PORTS for p in entry_ports)
+                        or ports.intersection(entry_ports) or len(entry_ports) != len(set(entry_ports))):
+                    raise ValueError("role process ports must be unique fixture ports")
+                ports.update(entry_ports)
+        started: dict[str, list[dict]] = {}
+        try:
+            for role in ("A", "B", "C", "W"):
+                for entry in specifications.get(role, []):
+                    record = self.start(role=role, **entry)
+                    started.setdefault(role, []).append(record)
+        except Exception:
+            try:
+                self.stop_all()
+            except Exception as cleanup_error:
+                raise RuntimeError(
+                    "role startup failed and owned-process rollback was incomplete; retain fixture root"
+                ) from cleanup_error
+            raise
+        return started
+
     def stop_all(self, *, grace: float = 4.0) -> list[dict]:
         """Stop recorded fixture processes; any ambiguous record aborts cleanup."""
         self._assert_root()
@@ -215,7 +266,8 @@ class LocalFixtureController:
         # The controller never changes host services, routes, firewall, or
         # Tailscale. It cannot attest that external actors left them unchanged.
         root = self.root
-        if root.is_symlink() or root.resolve(strict=True) != Path("/var/tmp") / self.fixture_id:
+        if (root.is_symlink()
+                or root.resolve(strict=True) != root.parent.resolve(strict=True) / self.fixture_id):
             raise RuntimeError("fixture root changed; refusing removal")
         shutil.rmtree(root)
         return {"fixture_id": self.fixture_id, "stopped": stopped,

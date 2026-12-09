@@ -1,18 +1,26 @@
 """Local synthetic checks for the canary's offline components."""
 import asyncio
 import datetime as dt
+import hashlib
 import json
+import os
 import shutil
 import socket
 import stat
+import subprocess
+import sys
 import threading
+import time
+import uuid
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import xhost_capture as capture
 import xhost_credentials as credentials
+import xhost_controller as controller
 import xhost_links as links
 import xhost_scenarios as scenarios
 import xhost_sink as sink
@@ -20,6 +28,7 @@ import xhost_witness as witness
 from test_xhost import FID, NOW, envelope, example, good
 from test_xhost import rig as rig
 from xhost_ledger import SinkReplyLost, SqliteSink, State, Witness
+import xhost_preflight as preflight
 
 
 def test_scenario_plan_and_fail_closed_cleanup():
@@ -104,6 +113,97 @@ def test_action_driver_passes_exact_observations_and_shares_case_ids():
     assert result["status"] == "verified-synthetic"
     assert {case for step, case in exercised if step in ("2a", "2b")} == {"2"}
     assert {case for step, case in exercised if step in ("5a", "5b")} == {"5"}
+
+
+def test_local_controller_starts_owned_role_and_cleans_only_fixture(monkeypatch):
+    # The current host test exercises the process lifecycle API; Linux-specific
+    # procps output remains covered only by the separately authorized Linux run.
+    monkeypatch.setattr(controller, "IS_LINUX", True)
+    fixture_id = "approval-failover-" + uuid.uuid4().hex[:12]
+    root = "/var/tmp/" + fixture_id
+    ctl = controller.LocalFixtureController(fixture_id, root)
+    bystander = None
+    decoy = None
+    prepared = False
+    try:
+        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        bystander_start = preflight._ps(bystander.pid, "lstart")
+        bystander_command = preflight._ps(bystander.pid, "command")
+        decoy = socket.socket()
+        decoy.bind(("127.0.0.1", 0))
+        decoy.listen()
+        fixture_listener = socket.socket()
+        for fixture_port in range(25000, 32001):
+            try:
+                fixture_listener.bind(("127.0.0.1", fixture_port))
+                break
+            except OSError:
+                continue
+        else:
+            raise RuntimeError("no free test fixture port")
+        fixture_listener.close()
+        executable_hash = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+        argv = [sys.executable, "-c",
+                "import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('127.0.0.1',int(sys.argv[2]))); s.listen(); time.sleep(60)",
+                fixture_id, str(fixture_port)]
+        ctl.prepare()
+        prepared = True
+        started = ctl.start_roles({"A": [{"name": "voter", "argv": argv,
+                                           "executable_sha256": executable_hash,
+                                           "ports": [fixture_port]}]})
+        assert started["A"][0]["fixture_id"] == fixture_id
+        assert preflight.owns(started["A"][0], fixture_id)
+        deadline = time.monotonic() + 3
+        while not controller._port_open(fixture_port) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert controller._port_open(fixture_port), (root + "/logs/voter.log", Path(root, "logs", "voter.log").read_text())
+
+        result = ctl.cleanup()
+        assert result["root_removed"] is True
+        assert result["ports_closed"] == [fixture_port]
+        assert result["host_baseline"] == "not_observed"
+        assert preflight._ps(bystander.pid, "lstart") == bystander_start
+        assert preflight._ps(bystander.pid, "command") == bystander_command
+        assert controller._port_open(decoy.getsockname()[1])
+    finally:
+        if "fixture_listener" in locals():
+            fixture_listener.close()
+        if prepared and Path(root).exists():
+            try:
+                ctl.cleanup()
+            except (OSError, RuntimeError, ValueError):
+                pass
+        if bystander is not None:
+            bystander.terminate()
+            bystander.wait(timeout=3)
+        if decoy is not None:
+            decoy.close()
+
+
+def test_local_controller_rolls_back_earlier_roles_after_pin_failure(monkeypatch):
+    monkeypatch.setattr(controller, "IS_LINUX", True)
+    fixture_id = "approval-failover-" + uuid.uuid4().hex[:12]
+    root = "/var/tmp/" + fixture_id
+    ctl = controller.LocalFixtureController(fixture_id, root)
+    executable_hash = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+    argv = [sys.executable, "-c", "import time; time.sleep(60)", fixture_id]
+    try:
+        ctl.prepare()
+        with pytest.raises(ValueError, match="does not match pin"):
+            ctl.start_roles({
+                "A": [{"name": "voter", "argv": argv, "executable_sha256": executable_hash}],
+                "B": [{"name": "ledger", "argv": argv, "executable_sha256": "0" * 64}],
+            })
+        record = json.loads(Path(root, "pids", "voter.json").read_text())
+        assert not preflight._ps(record["pid"], "lstart")
+        assert Path(root).is_dir()
+        assert ctl.cleanup()["root_removed"] is True
+    finally:
+        if Path(root).exists():
+            try:
+                ctl.cleanup()
+            except (OSError, RuntimeError, ValueError):
+                pass
 
 
 def test_witness_observes_each_commit_and_receipt_and_refuses_restore(rig):
