@@ -133,7 +133,8 @@ the task, and the ambiguity is copied into every slice.² ³ Every brief has:
    in the launching agent's window when practical (keeping Paseo parent metadata; proposed separate-workspace label
    `INTERACTIVE <repo> (<task>)`), include the exact Paseo
    designation `{<7-char-prefix> (<full-agent-UUID>) <project>/<window>/<tab>}` plus workspace ID for the actual
-   tab/window the human needs, and state where the interaction occurs (e.g., phone overlay vs Paseo tab). A GUI rename makes a name
+   tab/window the human needs, and state where the interaction occurs (e.g., phone overlay vs Paseo tab). Agent-chosen and
+   generated titles both follow the shared title policy in [docs/workspace-layout.md](workspace-layout.md). A GUI rename makes a name
    alone unreliable, a bare short ID is ambiguous, and including the 7-char prefix matches Paseo's tab tooltip directly
    (see [docs/ref-labels.md](ref-labels.md) and `AGENTS.md` Standing Order 5).
 9. **The delivery footer** ([docs/dispatch-footer.md](dispatch-footer.md)): where the report goes, the `.done`
@@ -452,6 +453,11 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     `paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata — compare it against the ID you passed, and
     retry with the verified UUID if they differ. Report the peer as unavailable only after confirming the exact full UUID
     still fails lookup (see also [docs/agent-identity.md](agent-identity.md)).
+12. **Pasted agent messages need a copy-ready reply when a reply is needed.** When an agent message arrives pasted by the
+    operator from a peer with no direct route, decide whether the source agent needs an answer. If so, put the clean reply
+    in a Markdown fenced code block for copy/paste. Its first line names the sender's host, interface, repo, and agent, then
+    `->` or `→`, then the receiving interface and agent when known. Use `?` for unknown fields. Copy it with the approved
+    `clip` route only when appropriate under the home instruction rule 15. See [docs/ref-labels.md](ref-labels.md#part-c--copy-ready-agent-handoffs).
 
 The session-finder relay shim (`relay.py`) was deleted 2026-11-14: send with `paseo send`.
 
