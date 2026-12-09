@@ -554,19 +554,19 @@ def _screen_shadow_symlinks(shadow_dir: Path) -> None:
                 if rel:
                     candidates.add(rel)
 
-    # 2. Working-tree symlinks (catches unstaged patch symlinks), pruning .git and preserved env dirs.
+    # 2. Working-tree symlinks (catches unstaged patch symlinks), checking symlinks BEFORE pruning .git / preserved env dirs.
     skip_dirs = {".git", *PRESERVED_ENV_DIRS}
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(root)
         kept: list[str] = []
         for d in dirnames:
-            if d in skip_dirs:
-                continue
             p = Path(dirpath) / d
             if p.is_symlink():
                 candidates.add(str(rel_dir / d) if str(rel_dir) != "." else d)
-            else:
-                kept.append(d)
+                continue
+            if d in skip_dirs:
+                continue
+            kept.append(d)
         dirnames[:] = kept
         for f in filenames:
             p = Path(dirpath) / f
@@ -691,6 +691,10 @@ def sync_shadow_worktree(
     except FleetExecError:
         _git(shadow_dir, ["reset", "--hard", "--quiet", head_sha], check=False)
         _git(shadow_dir, clean_args, check=False)
+        for keep in PRESERVED_ENV_DIRS:
+            kp = shadow_dir / keep
+            if kp.is_symlink():
+                kp.unlink(missing_ok=True)
         raise
 
     extracted: list[str] = []
@@ -724,8 +728,14 @@ def build_exec_env(
         path_val = f"/opt/homebrew/bin:{home}/.local/bin:{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
     else:
         path_val = f"{home}/.local/bin:/etc/profiles/per-user/{os.environ.get('USER', 'djbclark')}/bin:{home}/.nix-profile/bin:/run/current-system/sw/bin:/usr/bin:/bin"
-    venv_bin = shadow_dir / ".venv" / "bin"
-    if venv_bin.is_dir():
+    venv_dir = shadow_dir / ".venv"
+    venv_bin = venv_dir / "bin"
+    if (
+        not venv_dir.is_symlink()
+        and not venv_bin.is_symlink()
+        and venv_bin.is_dir()
+        and _is_within_root(shadow_dir.resolve(), venv_bin.resolve())
+    ):
         path_val = f"{venv_bin}:{path_val}"
     env["PATH"] = path_val
 

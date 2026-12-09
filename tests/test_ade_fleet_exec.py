@@ -364,3 +364,26 @@ def test_sync_shadow_refuses_unsafe_origin_and_post_apply_escaping_symlinks(tmp_
     assert ei3.value.exit_code == afe.EX_SECURITY
     assert not (shadow2 / "hook-link").exists()
 
+    # 4. Escaping directory symlink named after a preserved env dir (.venv -> outside dir) via unstaged patch MUST be rejected and cleaned up!
+    outside_venv = tmp_path / "outside-venv"
+    (outside_venv / "bin").mkdir(parents=True)
+    os.symlink(str(outside_venv), repo / ".venv")
+    subprocess.run(["git", "-C", str(repo), "add", ".venv"], check=True)
+    evil_venv_patch = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", ".venv"], check=True)
+
+    with pytest.raises(afe.FleetExecError) as ei4:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_venv_patch)
+    assert ei4.value.code == "UNSAFE_SYMLINK"
+    assert ei4.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / ".venv").is_symlink()
+
+    # 5. build_exec_env() itself refuses to prepend a symlinked .venv/bin onto PATH.
+    os.symlink(str(outside_venv), shadow2 / ".venv")
+    try:
+        env_out = afe.build_exec_env(shadow2, None)
+        assert str(shadow2 / ".venv" / "bin") not in env_out["PATH"].split(":")
+    finally:
+        (shadow2 / ".venv").unlink(missing_ok=True)
+
+
