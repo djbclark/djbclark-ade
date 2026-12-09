@@ -46,7 +46,6 @@ RETIRED_PROVIDERS = frozenset({
     "opencode",
     "crush",
     "agy",
-    "grok",
 })
 
 # Legacy ID vocabulary only; membership here never proves a provider mode.
@@ -151,19 +150,22 @@ def plan_unattended_config(
                       mechanism="mode", reason="native catalog marks one unattended mode")
         return result
     control_rows = controls.get("controls") if isinstance(controls, dict) and not controls.get("error") else None
-    if pid == "cursor" and isinstance(control_rows, list) and any(
+    if pid in {"cursor", "grok"} and isinstance(control_rows, list) and any(
         isinstance(c, dict) and c.get("type") == "toggle" and c.get("key") == "auto_accept"
         for c in control_rows
     ):
-        # Cursor is ACP; this is the daemon-owned tool-approval control, not a
-        # guessed provider mode. Preserve a selectable mode or omit it entirely.
+        # Cursor and grok (un-retired 2026-12-08, @xai-official/grok v1.0.106,
+        # ACP like Cursor: the daemon launches `grok agent stdio`) are ACP; this
+        # is the daemon-owned tool-approval control, not a guessed provider
+        # mode. Fail closed: only the actually advertised toggle admits it.
+        # Preserve a selectable mode or omit it entirely.
         selected = requested or catalog.get("defaultModeId")
         if selected is not None and selected not in ids:
-            result["reason"] = "requested/default Cursor mode absent from native catalog"
+            result["reason"] = f"requested/default {pid} mode absent from native catalog"
             return result
         result.update(status="ready", mode_id=selected, provider_options={"auto_accept": True},
                       mechanism="control", evidence="source-and-advertised-control",
-                      reason="ACP auto_accept toggle advertised by exact Cursor catalog")
+                      reason=f"ACP auto_accept toggle advertised by exact {pid} catalog")
         return result
     if pid == "pi" and not ids:
         result["reason"] = ("Pi exposes no selectable modes; extension UI requests can still block; "

@@ -30,7 +30,7 @@ export const STAMP_METADATA_KEY = "ade-yolo.applied";
 export const RESTRICTIVE_MODE_IDS = new Set(["plan", "read-only", "dontAsk"]);
 export const SKIP_METADATA_KEY = "ade-yolo.skip";
 export const SCOPE_METADATA_KEY = "ade.work-scope";
-export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy", "grok"];
+export const RETIRED_PROVIDERS = ["omp", "opencode", "crush", "agy"]; // grok un-retired 2026-12-08: the grok TUI (@xai-official/grok) is reinstalled and SuperGrok is active again (operator); see changelog grok-tui-return
 /** Mirror of frdminc/better-paseo server/turn-refs.ts provider -> Ref prefix map. */
 export const REF_BOT_PREFIXES = Object.freeze({
   claude: "CLAUDE",
@@ -157,10 +157,14 @@ export function planYoloPatch(config, metadata, catalog, controls) {
   const marked = catalog.modes.filter(m => m.isUnattended === true);
   if (!ids.includes(modeId)) modeId = marked.length === 1 ? marked[0].id : null;
   if (modeId) return { modeId };
-  if (provider === "cursor" && !controls?.error && Array.isArray(controls?.controls) &&
+  // Cursor and grok (un-retired 2026-12-08, @xai-official/grok v1.0.106, ACP
+  // like Cursor: the daemon launches `grok agent stdio`) are ACP; this is the
+  // daemon-owned tool-approval control, not a guessed provider mode. Fail
+  // closed: only the actually advertised toggle admits it.
+  if (["cursor", "grok"].includes(provider) && !controls?.error && Array.isArray(controls?.controls) &&
       controls.controls.some(c => c.type === "toggle" && c.key === "auto_accept")) {
     modeId = config.modeId ?? catalog.defaultModeId ?? null;
-    if (modeId !== null && !ids.includes(modeId)) return unavailable("Cursor mode absent from native catalog");
+    if (modeId !== null && !ids.includes(modeId)) return unavailable(`${provider} mode absent from native catalog`);
     return { ...(modeId === null ? {} : { modeId }),
       providerOptions: { ...config.providerOptions, auto_accept: true } };
   }

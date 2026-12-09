@@ -42,7 +42,7 @@ that stamp is *legacy*: created before the plugin was installed (Hermes included
 internal, imported, or stripped of its stamp (the SDK exposes no install time, so "no stamp" is a superset of
 "created before install"). Legacy agents are allowed with a warning naming the agent id, provider,
 saved mode and `auto_accept` value, with no catalog lookup or mode mutation. Retired providers
-(omp, opencode, crush, agy, grok) are refused first for ordinary non-exempt opens, legacy or not.
+(omp, opencode, crush, agy; grok un-retired 2026-12-08 with the grok TUI reinstall) are refused first for ordinary non-exempt opens, legacy or not.
 If the host drops the metadata, every agent reads as legacy and receives the allow-and-log policy. This hook can check or
 refuse, not mutate saved modes. History reads do not open a runtime and remain allowed.
 A matching saved value is a **preflight**, not post-open proof. Native runtime
@@ -79,7 +79,7 @@ modes; refusing a legacy agent in a more restrictive mode would only create oper
 The plugin is not installed by this repo. Never prompt an operator's own agent or Hermes: the canary resumes
 only throwaway agents it created. Providers are a closed list: claude, codex, antigravity, pi, cursor, each only
 if enabled in `paseo provider ls --json`. Other enabled providers are not created in step 1; if probed in step 4, use `cline` (never a Hermes
-throwaway), and the create is an **expected refusal** (hermes, cline: unverified; grok and other retired clients: retired). Run in
+throwaway), and the create is an **expected refusal** (hermes, cline: unverified; omp and other retired clients: retired; grok since 2026-12-08 an allowed route again). Run in
 order; stop and roll back on a result not listed as expected.
 
 0. Audit before installing: list unarchived agents (`paseo ls -g --json`) and, per id,

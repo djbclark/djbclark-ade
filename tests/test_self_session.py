@@ -3726,8 +3726,8 @@ def test_provider_and_route_kind_are_mutually_exclusive(setup):
 
 
 @pytest.mark.parametrize('retired', [
-    'opencode/x', 'omp/x', 'crush/x', 'agy/x', 'grok/x',
-    'OpenCode/x', 'OPENCODE/x', 'AGY/gemini-4-neon', 'OMP/x', 'Grok/x', 'Crush/x',
+    'opencode/x', 'omp/x', 'crush/x', 'agy/x',
+    'OpenCode/x', 'OPENCODE/x', 'AGY/gemini-4-neon', 'OMP/x', 'Crush/x',
 ])
 @pytest.mark.parametrize('mode', [None, 'plan'])
 def test_retired_provider_refused_before_any_native_call(setup, retired, mode):
