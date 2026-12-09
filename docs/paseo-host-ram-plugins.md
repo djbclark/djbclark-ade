@@ -5,7 +5,7 @@
 | Host | Plugin | Registry id | Notes |
 |------|--------|---------------|--------|
 | macOS (this machine) | **Resources** | `zedobaia/resources` | Uses `memory_pressure` and Activity Monitor–style footprints. |
-| `mac` | **Vitals** | `tomgrin10/vitals` | Installed `1.0.0` must move to `1.3.1` in the next fork rollout; then verify the registry check is current. |
+| `mac` | **Vitals** | `tomgrin10/vitals` | Installed `1.0.0` must move to at least `1.3.1` in the next fork rollout; then verify the registry check is current. |
 | Linux daemons | **Vitals** optional | `tomgrin10/vitals` | Per-agent `/proc` trees; Linux `MemAvailable` is already correct. |
 
 Vitals `1.0.0` on `mac` uses Node `os.freemem()` and can show about 99% used
@@ -37,7 +37,7 @@ During the next approved fork rollout, run the fork-safe plugin updater on each
 host after daemon readiness. It updates non-fork remote plugins and leaves fork
 and local directory plugins to their qualified owner paths; the rollout checklist
 requires a current readback for every installed plugin. On `mac`, update `vitals`
-from `1.0.0` to `1.3.1` and verify `paseo plugin update vitals --check --json`
+from `1.0.0` to at least `1.3.1` and verify `paseo plugin update vitals --check --json`
 reports no pending update. Keep Resources as the Mac RAM reference and
 `load-watch admit` as the launch-admission source.
 

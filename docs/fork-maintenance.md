@@ -74,7 +74,7 @@ runtime paths are unchanged by this foundation.
    through that owner's deployment path. Recheck the complete inventory and hold
    the host if any plugin remains stale, errors, or has no verifiable owner or
    target. A skipped fork or directory plugin is not a passing update result.
-   On `mac`, require `vitals` `1.3.1` and a no-update result from
+   On `mac`, require `vitals` at least `1.3.1` and a no-update result from
    `paseo plugin update vitals --check --json`; the desktop upgrade alone cannot
    advance it. Record per-host plugin receipts beside the runtime identity check.
 6. **CFEngine/libntech:** coordinate with its lead, consume the existing tendcf
