@@ -183,6 +183,48 @@ def begin_lead_create(
                     "error": f"owner server inspection returned {owner_state!r}; failing closed",
                 }
             prev_owner = rec["owner"]
+        elif state == "transferring":
+            owner = rec.get("owner") if isinstance(rec.get("owner"), dict) else None
+            if owner is not None:
+                owner_state = inspect_owner_fn(owner)
+                if owner_state == "live":
+                    # Reconcile live transferring predecessor via fenced rollback CAS (E -> E+1),
+                    # preserving handoff lineage and permanently fencing any late standby successor.
+                    rb_rec: dict[str, Any] = {
+                        "repo": repo,
+                        "epoch": cur_epoch + 1,
+                        "state": "active",
+                        "owner": owner,
+                        "candidate": None,
+                        "predecessor": rec.get("predecessor"),
+                        "abandoned": cand,
+                    }
+                    try:
+                        new_seq, committed = client.cas_lead(repo, seq, rb_rec)
+                    except FleetLeadConflictError:
+                        return {"status": "conflict", "epoch": cur_epoch}
+                    return {
+                        "status": "rolled_back",
+                        "epoch": cur_epoch + 1,
+                        "owner": owner,
+                        "seq": new_seq,
+                        "record": committed,
+                    }
+                if owner_state != "absent":
+                    return {
+                        "status": "owner_unreachable",
+                        "epoch": cur_epoch,
+                        "owner": owner,
+                        "error": f"transferring owner server inspection returned {owner_state!r}; failing closed",
+                    }
+                prev_owner = owner
+            elif isinstance(rec.get("predecessor"), dict):
+                prev_owner = rec["predecessor"]
+        elif state == "creating":
+            if isinstance(rec.get("predecessor"), dict):
+                prev_owner = rec["predecessor"]
+            elif isinstance(rec.get("owner"), dict):
+                prev_owner = rec["owner"]
 
     next_epoch = cur_epoch + 1
     new_rec: dict[str, Any] = {
@@ -223,22 +265,46 @@ def commit_lead_create(
     server_id: str,
     agent_id: str,
     predecessor: dict[str, Any] | None = None,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Phase 2 of `ade-lead-of ensure`: commit standby candidate `creating(E, attempt_id) -> active(E)`.
 
     Caller MUST keep the newly spawned candidate in standby (zero repo work) until this returns `status == "active"`.
-    On `aborted_orphan` (CAS conflict), caller MUST immediately archive the standby candidate.
+    Validates current creating record, epoch, attempt_id, and candidate fence deadline before CAS so an expired
+    candidate can never commit after becoming eligible for orphan cleanup.
+    On `aborted_orphan`, caller MUST immediately archive the standby candidate.
     """
     validate_repo_slug(repo)
     if not UUID_RE.fullmatch(agent_id):
         raise FleetLeadError(f"invalid agent_id: {agent_id!r}")
+    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cur_seq, cur_rec, err = client.get_lead(repo)
+    if err is not None:
+        return {"status": "error", "error": err}
+    if cur_seq != expected_seq or not isinstance(cur_rec, dict) or cur_rec.get("state") != "creating":
+        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
+    if int(cur_rec.get("epoch") or 0) != int(epoch):
+        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
+    cand = cur_rec.get("candidate") if isinstance(cur_rec.get("candidate"), dict) else None
+    if cand is None or cand.get("attempt_id") != attempt_id:
+        return {"status": "aborted_orphan", "epoch": int(epoch), "attempt_id": attempt_id, "agent_id": agent_id}
+    fence_dl = int(cand.get("fence_deadline_ms") or 0)
+    if t_ms >= fence_dl:
+        return {
+            "status": "aborted_orphan",
+            "reason": "fence_expired",
+            "epoch": int(epoch),
+            "attempt_id": attempt_id,
+            "agent_id": agent_id,
+        }
+    eff_pred = predecessor if predecessor is not None else cur_rec.get("predecessor")
     active_rec: dict[str, Any] = {
         "repo": repo,
         "epoch": int(epoch),
         "state": "active",
         "owner": {"host": host, "server_id": server_id, "agent_id": agent_id},
         "candidate": None,
-        "predecessor": predecessor,
+        "predecessor": eff_pred,
     }
     try:
         new_seq, committed = client.cas_lead(repo, expected_seq, active_rec)
@@ -341,22 +407,39 @@ def check_cross_host_handoff_preflight(
     elif out_unpushed.strip():
         blockers.append("unpushed_local_commits")
 
-    # 5. Active local ade_claims owned by lead_id
-    cdir = claims_dir if claims_dir is not None else (Path.home() / ".local" / "state" / "ade" / "claims")
-    if cdir.is_dir():
-        for entry in sorted(cdir.glob("*.json")):
+    # 5. Active local ade_claims owned by lead_id (authoritative ade_claims schema, expiry, and ADE_STATE_DIR)
+    import ade_claims as _claims  # noqa: PLC0415
+
+    active_claims: list[dict[str, Any]] = []
+    if claims_dir is None:
+        try:
+            active_claims = [c for c in _claims.list_claims(strict=True) if _claims.claim_state_active(c)]
+        except _claims.ClaimsUnreadableError:
+            blockers.append("claims_unreadable")
+    elif claims_dir.is_dir():
+        try:
+            entries = sorted(p for p in claims_dir.iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+        except OSError:
+            blockers.append("claims_unreadable")
+            entries = []
+        for entry in entries:
             try:
-                doc = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(doc, dict):
-                continue
-            if doc.get("released_at") or doc.get("status") == "released":
-                continue
-            owner_agent = doc.get("owner_agent") or (doc.get("owner") or {}).get("agent_id")
-            if owner_agent == lead_id or doc.get("lead") == lead_id:
-                blockers.append(f"active_local_claim:{entry.stem}")
+                raw = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                blockers.append(f"claims_unreadable:{entry.name}")
                 break
+            if not isinstance(raw, dict):
+                blockers.append(f"claims_unreadable:{entry.name}")
+                break
+            doc = _claims._sanitize(raw, entry.stem)
+            if _claims.claim_state_active(doc):
+                active_claims.append(doc)
+    for doc in active_claims:
+        owner = doc.get("owner") if isinstance(doc.get("owner"), dict) else {}
+        owners = {owner.get("agent"), owner.get("record"), owner.get("session"), doc.get("lead")}
+        if lead_id in owners:
+            blockers.append(f"active_local_claim:{doc.get('id') or 'unknown'}")
+            break
 
     # 6. In-flight workers (`STATUS: working` or `.done` missing `.done.ack`) under reports_dir/<lead_id>/
     rbase = reports_dir if reports_dir is not None else (Path.home() / ".local" / "state" / "agent-reports")

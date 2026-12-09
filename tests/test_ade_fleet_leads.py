@@ -19,6 +19,7 @@ BIN = REPO / "bin"
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
+import ade_claims  # noqa: E402
 import ade_fleet_config as afc  # noqa: E402
 import ade_fleet_leads as afl  # noqa: E402
 
@@ -92,6 +93,16 @@ def test_phase2d_gate1_and_gate2_concurrent_ensure_and_standby_crash_recovery() 
     assert afl.is_orphaned_standby_candidate({"ade.creating_attempt": "att-bigmac"}, a1, cur_rec, now_ms=t0 + 45_000) is False
     assert afl.is_orphaned_standby_candidate({"ade.creating_attempt": "att-bigmac"}, a1, cur_rec, now_ms=t0 + 91_000) is True
 
+    # 3b. Late creator cannot commit after fence_deadline_ms EVEN IF sequence did not change (prevents orphan-cleanup race)!
+    late_before_takeover = afl.commit_lead_create(
+        store, "demo", expected_seq=r1["seq"], epoch=1, attempt_id="att-bigmac",
+        host="vps-hub", server_id="srv_VPS", agent_id=a1, now_ms=t0 + 91_000,
+    )
+    assert late_before_takeover["status"] == "aborted_orphan"
+    assert late_before_takeover.get("reason") == "fence_expired"
+    seq_after_late, rec_after_late, _ = store.get_lead("demo")
+    assert seq_after_late == r1["seq"] and rec_after_late is not None and rec_after_late["state"] == "creating"
+
     # 4. After fence expires, vps-hub recovers cleanly at epoch 2 and commits `a2`!
     r2 = afl.begin_lead_create(
         store, "demo", attempt_id="att-vps-2", target_host="vps-hub", target_server_id="srv_VPS",
@@ -100,14 +111,14 @@ def test_phase2d_gate1_and_gate2_concurrent_ensure_and_standby_crash_recovery() 
     assert r2["status"] == "creating" and r2["epoch"] == 2
     c2 = afl.commit_lead_create(
         store, "demo", expected_seq=r2["seq"], epoch=2, attempt_id="att-vps-2",
-        host="vps-hub", server_id="srv_VPS", agent_id=a2,
+        host="vps-hub", server_id="srv_VPS", agent_id=a2, now_ms=t0 + 96_000,
     )
     assert c2["status"] == "active"
 
     # 5. Late bigmac creator wakes up and tries to commit `a1` -> `aborted_orphan`, AND `a1` is detected as orphan!
     late = afl.commit_lead_create(
         store, "demo", expected_seq=r1["seq"], epoch=1, attempt_id="att-bigmac",
-        host="vps-hub", server_id="srv_VPS", agent_id=a1,
+        host="vps-hub", server_id="srv_VPS", agent_id=a1, now_ms=t0 + 97_000,
     )
     assert late["status"] == "aborted_orphan"
     _, active_rec, _ = store.get_lead("demo")
@@ -183,6 +194,50 @@ def test_phase2d_gate3_handoff_transfer_fence_rollback_and_redirect() -> None:
     }
 
 
+def test_begin_lead_create_reconciles_expired_transfer_predecessor() -> None:
+    """Expired `transferring` records reconcile predecessor: fail closed on unreachable, roll back if live, preserve lineage if absent."""
+    t0 = 1_700_000_000_000
+    pred_id = "11111111-1111-4111-8111-111111111111"
+    pred_owner = {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": pred_id}
+
+    def _seed_expired_transfer() -> _MockLeadStore:
+        s = _MockLeadStore()
+        s.cas_lead("demo", 0, {
+            "repo": "demo", "epoch": 4, "state": "transferring",
+            "owner": pred_owner,
+            "candidate": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": None, "attempt_id": "xf-4", "fence_deadline_ms": t0 + 120_000},
+            "predecessor": None,
+        })
+        return s
+
+    # 1. Unreachable predecessor -> fail closed (`owner_unreachable`), never spawn duplicate!
+    s_unreach = _seed_expired_transfer()
+    r_unreach = afl.begin_lead_create(
+        s_unreach, "demo", attempt_id="att-new", target_host="mac", target_server_id="srv_MAC",
+        inspect_owner_fn=lambda _o: "unreachable", now_ms=t0 + 130_000,
+    )
+    assert r_unreach["status"] == "owner_unreachable" and r_unreach["owner"] == pred_owner
+
+    # 2. Live predecessor -> fenced rollback CAS bumping epoch 4 -> 5, retaining pred_owner!
+    s_live = _seed_expired_transfer()
+    r_live = afl.begin_lead_create(
+        s_live, "demo", attempt_id="att-new", target_host="mac", target_server_id="srv_MAC",
+        inspect_owner_fn=lambda _o: "live", now_ms=t0 + 130_000,
+    )
+    assert r_live["status"] == "rolled_back" and r_live["epoch"] == 5 and r_live["owner"] == pred_owner
+    _, rec_live, _ = s_live.get_lead("demo")
+    assert rec_live is not None and rec_live["state"] == "active" and rec_live["owner"] == pred_owner
+
+    # 3. Absent predecessor -> transitions to creating(epoch=5) while preserving `predecessor = pred_owner`!
+    s_absent = _seed_expired_transfer()
+    r_absent = afl.begin_lead_create(
+        s_absent, "demo", attempt_id="att-new", target_host="mac", target_server_id="srv_MAC",
+        inspect_owner_fn=lambda _o: "absent", now_ms=t0 + 130_000,
+    )
+    assert r_absent["status"] == "creating" and r_absent["epoch"] == 5
+    assert r_absent["record"]["predecessor"] == pred_owner
+
+
 def test_phase2d_gate4_and_gate6_preflight_blocks_dirty_stash_claims_workers_and_local_pin(tmp_path: Path) -> None:
     """Gate 4 & 6 (§XII.E.1 & §XII.E.3): unlabeled chat, lead_host=local, stash, local claim, in-flight worker all force local handoff."""
     repo = _init_git_repo_with_remote(tmp_path)
@@ -227,13 +282,49 @@ def test_phase2d_gate4_and_gate6_preflight_blocks_dirty_stash_claims_workers_and
     assert stashed["ok"] is False and "non_empty_stash" in stashed["blockers"]
     subprocess.run(["git", "-C", str(repo), "stash", "clear"], check=True)
 
-    # 5. Active local claim owned by lead_id -> blocked!
+    # 5. Active local claim created via authoritative ade_claims.make_claim() (`owner.agent == lead_id`, no `lead`) -> blocked!
+    #    Also verifies `ADE_STATE_DIR` discovery when `claims_dir=None`, and that expired/released claims do NOT block.
+    real_claim = ade_claims.make_claim(
+        id="demo-wt",
+        path=str(repo),
+        repo_origin="",
+        branch="main",
+        base_sha="0" * 40,
+        owner_agent=lead_id,
+    )
     cfile = claims_dir / "demo-wt.json"
-    cfile.write_text(json.dumps({"owner_agent": lead_id}), encoding="utf-8")
+    cfile.write_text(json.dumps(real_claim), encoding="utf-8")
     claimed = afl.check_cross_host_handoff_preflight(
         repo, lead_id=lead_id, claims_dir=claims_dir, reports_dir=reports_dir, labels={"ade.lead_mode": "headless"}
     )
-    assert claimed["ok"] is False and any(b.startswith("active_local_claim:") for b in claimed["blockers"])
+    assert claimed["ok"] is False and "active_local_claim:demo-wt" in claimed["blockers"]
+
+    # Check ADE_STATE_DIR auto-discovery when claims_dir is omitted.
+    state_env_dir = tmp_path / "ade-state"
+    (state_env_dir / "claims").mkdir(parents=True)
+    (state_env_dir / "claims" / "demo-env.json").write_text(
+        json.dumps({**real_claim, "id": "demo-env"}), encoding="utf-8"
+    )
+    old_state_env = os.environ.get("ADE_STATE_DIR")
+    os.environ["ADE_STATE_DIR"] = str(state_env_dir)
+    try:
+        claimed_env = afl.check_cross_host_handoff_preflight(
+            repo, lead_id=lead_id, reports_dir=reports_dir, labels={"ade.lead_mode": "headless"}
+        )
+        assert claimed_env["ok"] is False and "active_local_claim:demo-env" in claimed_env["blockers"]
+    finally:
+        if old_state_env is None:
+            os.environ.pop("ADE_STATE_DIR", None)
+        else:
+            os.environ["ADE_STATE_DIR"] = old_state_env
+
+    # Expired claim does NOT block.
+    expired_claim = {**real_claim, "expires_at": "2020-01-01T00:00:00Z"}
+    cfile.write_text(json.dumps(expired_claim), encoding="utf-8")
+    not_blocked = afl.check_cross_host_handoff_preflight(
+        repo, lead_id=lead_id, claims_dir=claims_dir, reports_dir=reports_dir, labels={"ade.lead_mode": "headless"}
+    )
+    assert not_blocked["ok"] is True
     cfile.unlink()
 
     # 6. In-flight worker (`STATUS: working`) or unacked `.done` -> blocked!
