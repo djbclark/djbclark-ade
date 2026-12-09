@@ -394,6 +394,7 @@ def test_ensure_repo_lead_fails_closed_on_configured_authority_outage_and_uses_r
     }
     monkeypatch.setattr(frouter, "load_fleet_snapshot", lambda **_k: fake_snap)
     monkeypatch.setattr(frouter, "read_online_server_ids", lambda **_k: {"srv_BIGMAC", "srv_VPS"})
+    monkeypatch.setattr(frouter, "_resolve_caller_rpc_ready", lambda _explicit=None: True)
     thost, tsrv, is_rem = lead_of._select_fleet_lead_host(
         "demo", str(repo_dir), env={"HOME": str(tmp_path), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC", "ADE_LOCAL_HOST": "bigmac"},
         home=home, provider_hint="codex", model_hint="gpt-5",
