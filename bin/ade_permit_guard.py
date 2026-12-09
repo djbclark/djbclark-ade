@@ -13,25 +13,31 @@ This module provides one shared, fail-closed decision engine used by:
   - `claude/hooks/archived_send_gate.py` (PreToolUse hook for Bash and `mcp__.*respond_to_permission`)
 
 Rules:
-  1. Non-agent operator CLI shells (no `PASEO_AGENT_ID` and `require_agent_caller=False`) pass through.
-  2. Operator `ask_question` / `elicitation` cards are ALWAYS refused for agent callers —
-     detected by `requestId` (`elicitation:*`, `ask_question`, `askuserquestion`), question-answer
-     response payload (`answers`, `selectedActionId`), `--all`, or the target's live
-     `PendingPermissions` metadata. No env override bypasses this rule.
+  1. Non-agent operator CLI shells (no agent-session env markers and `require_agent_caller=False`)
+     pass through.
+  2. Operator question / plan / mode / elicitation cards are ALWAYS refused for agent callers —
+     detected by `requestId` (`elicitation:*`, `ask_question`, `askuserquestion`,
+     `request_user_input`, `exit_plan_mode`, `enter_plan_mode`, `switch_mode`), question-answer
+     response payload (`answers`, `selectedActionId`, CLI `--input`/`--updated-input` JSON),
+     `--all`, or the target's live `PendingPermissions` metadata (checking both exact and prefix
+     matches on `id`, `tool`, `toolName`, `name`, and `kind`). Prefix-only `requestId`s are
+     refused to prevent prefix-bypass of elicitation cards. No env override bypasses this rule.
   3. Non-elicitation permission responses from an agent caller are allowed ONLY when the caller
      proves direct ownership of the target via `ade_send_guard.owner_proof` (`ParentAgentId`
      lineage or `ade.lead` lineage) on the local daemon, or an exact operator CLI override
      `ADE_ALLOW_PEER_PERMIT=<target_uuid>:<request_id>` (unconditionally popped before exec).
-     Remote (`--host`/`serverId`) or uninspectable targets fail closed.
+     Remote (`--host`/`PASEO_HOST`/`serverId`), alternate `--home`/inline `PASEO_HOME`, or
+     uninspectable targets fail closed.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_send_guard as sg  # noqa: E402
@@ -39,8 +45,21 @@ import ade_send_guard as sg  # noqa: E402
 ALLOW_PEER_PERMIT_ENV = "ADE_ALLOW_PEER_PERMIT"  # <target_uuid>:<req_id>; never overrides elicitation
 EXIT_REFUSED = 4
 
+AGENT_SESSION_ENV_MARKERS = (
+    "PASEO_AGENT_ID",
+    "PASEO_WORKSPACE_ID",
+    "PASEO_AGENT_CWD",
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "PI_SESSION_ID",
+    "ADE_CLAIM_ID",
+)
+
 _ELICITATION_RE = re.compile(
-    r"(^elicitation:|elicitation|ask[_-]?user[_-]?question|ask[_-]?question)",
+    r"(^elicitation:|elicitation|ask[_-]?user[_-]?question|ask[_-]?question|"
+    r"request[_-]?user[_-]?input|exit[_-]?plan[_-]?mode|enter[_-]?plan[_-]?mode|"
+    r"switch[_-]?mode|askuserquestion|exitplanmode|enterplanmode|switchmode)",
     re.IGNORECASE,
 )
 
@@ -55,6 +74,7 @@ _GLOBAL_VALUE_OPTS = frozenset({
     "--token",
     "--config",
     "--format",
+    "-o",
 })
 
 # Subcommand options accepted after `permit allow|deny` that consume the next argv token.
@@ -66,6 +86,8 @@ _PERMIT_VALUE_OPTS = frozenset({
     "--server-id",
     "--server-url",
     "--token",
+    "--format",
+    "-o",
     "--reason",
     "-r",
     "--message",
@@ -85,7 +107,28 @@ _PERMIT_BOOL_OPTS = frozenset({
     "--verbose",
     "-v",
     "--no-color",
+    "--no-headers",
+    "--interrupt",
 })
+
+
+def is_agent_environment(env: Mapping[str, str] | None = None) -> bool:
+    """True when the process environment carries any agent-session indicator."""
+    proc_env = os.environ if env is None else env
+    return any(bool((proc_env.get(k) or "").strip()) for k in AGENT_SESSION_ENV_MARKERS)
+
+
+def _short_cluster_takes_value(tok: str, value_short_chars: str) -> str | None:
+    """Return the value-taking short flag char if `tok` is a short option or cluster ending in one (e.g. `-qo`)."""
+    if not tok.startswith("-") or tok.startswith("--") or len(tok) < 2 or "=" in tok:
+        return None
+    flags = tok[1:]
+    if not flags.isalpha():
+        return None
+    last = flags[-1]
+    if last in value_short_chars:
+        return f"-{last}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -96,6 +139,7 @@ class PermitCommand:
     allow_all: bool = False
     remote_host: str | None = None
     paseo_home: str | None = None
+    input_json: str | None = None
     parse_error: str = ""
 
 
@@ -112,6 +156,7 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
     i = 0
     remote_host: str | None = None
     paseo_home: str | None = None
+    input_json: str | None = None
 
     while i < len(args):
         tok = args[i]
@@ -124,7 +169,9 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
             break
         if tok.startswith("-"):
             opt, has_eq, val = tok.partition("=")
-            if opt in _GLOBAL_VALUE_OPTS:
+            short_val_opt = None if has_eq else _short_cluster_takes_value(opt, "oH")
+            if opt in _GLOBAL_VALUE_OPTS or short_val_opt is not None:
+                eff = short_val_opt or opt
                 if not has_eq:
                     if i + 1 >= len(args):
                         return PermitCommand(verb=None)
@@ -132,9 +179,9 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
                     i += 2
                 else:
                     i += 1
-                if opt in ("--host", "-H", "--server", "--server-id", "--server-url"):
+                if eff in ("--host", "-H", "--server", "--server-id", "--server-url"):
                     remote_host = val or remote_host
-                elif opt == "--home":
+                elif eff == "--home":
                     paseo_home = val or paseo_home
                 continue
             i += 1
@@ -154,7 +201,9 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
             return PermitCommand(verb=None)
         if tok.startswith("-"):
             opt, has_eq, val = tok.partition("=")
-            if opt in _GLOBAL_VALUE_OPTS or opt in _PERMIT_VALUE_OPTS:
+            short_val_opt = None if has_eq else _short_cluster_takes_value(opt, "oHrm")
+            if opt in _GLOBAL_VALUE_OPTS or opt in _PERMIT_VALUE_OPTS or short_val_opt is not None:
+                eff = short_val_opt or opt
                 if not has_eq:
                     if i + 1 >= len(args):
                         return PermitCommand(verb=None)
@@ -162,10 +211,12 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
                     i += 2
                 else:
                     i += 1
-                if opt in ("--host", "-H", "--server", "--server-id", "--server-url"):
+                if eff in ("--host", "-H", "--server", "--server-id", "--server-url"):
                     remote_host = val or remote_host
-                elif opt == "--home":
+                elif eff == "--home":
                     paseo_home = val or paseo_home
+                elif eff in ("--input", "--updated-input"):
+                    input_json = val
                 continue
             i += 1
             continue
@@ -200,7 +251,9 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
             if opt in _PERMIT_BOOL_OPTS:
                 i += 1
                 continue
-            if opt in _PERMIT_VALUE_OPTS or opt in _GLOBAL_VALUE_OPTS:
+            short_val_opt = None if has_eq else _short_cluster_takes_value(opt, "oHrm")
+            if opt in _PERMIT_VALUE_OPTS or opt in _GLOBAL_VALUE_OPTS or short_val_opt is not None:
+                eff = short_val_opt or opt
                 if not has_eq:
                     if i + 1 >= len(args):
                         parse_error = f"missing value for {opt}"
@@ -209,10 +262,16 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
                     i += 2
                 else:
                     i += 1
-                if opt in ("--host", "-H", "--server", "--server-id", "--server-url"):
+                if eff in ("--host", "-H", "--server", "--server-id", "--server-url"):
                     remote_host = val or remote_host
-                elif opt == "--home":
+                elif eff == "--home":
                     paseo_home = val or paseo_home
+                elif eff in ("--input", "--updated-input"):
+                    input_json = val
+                continue
+            # Allow simple clustered boolean short options like `-qy`, `-qv`.
+            if not has_eq and not opt.startswith("--") and len(opt) > 2 and set(opt[1:]).issubset({"q", "y", "v"}):
+                i += 1
                 continue
             parse_error = f"unrecognized permit option {opt}"
             i += 1
@@ -231,6 +290,7 @@ def parse_permit_argv(argv: list[str]) -> PermitCommand:
         allow_all=allow_all,
         remote_host=remote_host,
         paseo_home=paseo_home,
+        input_json=input_json,
         parse_error=parse_error,
     )
 
@@ -258,12 +318,12 @@ def _pending_item_is_elicitation(item: Any) -> str:
     if not isinstance(item, dict):
         return ""
     kind = str(item.get("kind") or item.get("Kind") or "").strip().lower()
-    if kind in ("question", "elicitation", "ask_question"):
-        return f"pending request kind is {kind!r}"
-    for key in ("id", "Id", "requestId", "toolName", "tool_name", "ToolName", "name", "Name"):
+    if kind and kind != "tool":
+        return f"pending request kind is {kind!r} (non-tool operator card)"
+    for key in ("id", "Id", "requestId", "tool", "Tool", "toolName", "tool_name", "ToolName", "name", "Name"):
         val = item.get(key)
         if isinstance(val, str) and _ELICITATION_RE.search(val):
-            return f"pending request {key}={val!r} is an operator question/elicitation"
+            return f"pending request {key}={val!r} is an operator question/plan/elicitation card"
     req_obj = item.get("request")
     if isinstance(req_obj, dict):
         return _pending_item_is_elicitation(req_obj)
@@ -276,10 +336,10 @@ def is_elicitation_request(
     response: Any = None,
     pending_request: Any = None,
 ) -> str:
-    """Return a non-empty reason if this permission response targets an operator question/elicitation."""
+    """Return a non-empty reason if this permission response targets an operator question/plan/elicitation."""
     if isinstance(request_id, str) and request_id.strip():
         if _ELICITATION_RE.search(request_id.strip()):
-            return f"requestId {request_id.strip()!r} is an operator ask_question/elicitation card"
+            return f"requestId {request_id.strip()!r} is an operator ask_question/plan/elicitation card"
     payload_reason = _dict_has_question_payload(response)
     if payload_reason:
         return payload_reason
@@ -289,17 +349,22 @@ def is_elicitation_request(
     return ""
 
 
-def _matching_pending_request(record: dict[str, Any], request_id: str) -> dict[str, Any] | None:
+def _matching_pending_requests(record: dict[str, Any], request_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """Return all `(item_id, item)` entries in `PendingPermissions` matching `request_id` exactly or by prefix."""
     pending = record.get("PendingPermissions")
-    if not isinstance(pending, list):
-        return None
+    if not isinstance(pending, list) or not request_id:
+        return []
+    matches: list[tuple[str, dict[str, Any]]] = []
     for item in pending:
         if not isinstance(item, dict):
             continue
-        for key in ("id", "Id", "requestId"):
-            if item.get(key) == request_id:
-                return item
-    return None
+        item_id = next(
+            (item[k] for k in ("id", "Id", "requestId") if isinstance(item.get(k), str) and item[k]),
+            "",
+        )
+        if item_id and (item_id == request_id or item_id.startswith(request_id)):
+            matches.append((item_id, item))
+    return matches
 
 
 def check_permit_call(
@@ -308,6 +373,7 @@ def check_permit_call(
     *,
     allow_all: bool = False,
     response: Any = None,
+    input_json: str | None = None,
     sender: str | None = None,
     require_agent_caller: bool = False,
     inspect: Callable[[str], dict[str, Any]] | None = None,
@@ -337,7 +403,26 @@ def check_permit_call(
             reason="agents may not run `paseo permit ... --all` (can dismiss operator ask_question/elicitation cards)",
         )
 
-    elicit_reason = is_elicitation_request(request_id, response=response)
+    effective_response = response
+    if input_json is not None:
+        try:
+            parsed_input = json.loads(input_json)
+        except ValueError as exc:
+            return PermitDecision(
+                allowed=False,
+                reason=f"refused: malformed --input JSON ({exc}); failing closed",
+            )
+        if not isinstance(parsed_input, dict):
+            return PermitDecision(
+                allowed=False,
+                reason="refused: --input JSON must be an object; failing closed",
+            )
+        if effective_response is None:
+            effective_response = {"updatedInput": parsed_input}
+        elif isinstance(effective_response, dict):
+            effective_response = {**effective_response, "updatedInput": parsed_input}
+
+    elicit_reason = is_elicitation_request(request_id, response=effective_response)
     if elicit_reason:
         return PermitDecision(
             allowed=False,
@@ -361,7 +446,7 @@ def check_permit_call(
         return PermitDecision(
             allowed=False,
             reason=(
-                f"refused: alternate --home {paseo_home!r} cannot verify "
+                f"refused: alternate --home/PASEO_HOME {paseo_home!r} cannot verify "
                 f"child ownership or elicitation kind against the live daemon; failing closed"
             ),
         )
@@ -399,9 +484,9 @@ def check_permit_call(
         )
 
     target_id = record["Id"]
-    pending_item = _matching_pending_request(record, request_id)
-    if pending_item is not None:
-        pending_elicit = is_elicitation_request(request_id, response=response, pending_request=pending_item)
+    matches = _matching_pending_requests(record, request_id)
+    for item_id, pending_item in matches:
+        pending_elicit = is_elicitation_request(item_id, response=effective_response, pending_request=pending_item)
         if pending_elicit:
             return PermitDecision(
                 allowed=False,
@@ -410,6 +495,14 @@ def check_permit_call(
                     f"ask_question/elicitation cards (see getpaseo/paseo#12787)"
                 ),
             )
+    if matches and not any(item_id == request_id for item_id, _ in matches):
+        return PermitDecision(
+            allowed=False,
+            reason=(
+                f"refused: prefix requestId {request_id!r} does not exactly match pending permission id; "
+                f"specify the full exact requestId (failing closed against prefix bypass)"
+            ),
+        )
 
     if allow_peer_override and allow_peer_override.strip() == f"{target_id}:{request_id}":
         return PermitDecision(allowed=True, proof=f"operator-override:{target_id}:{request_id}")
@@ -431,7 +524,7 @@ def check_permit_call(
 def default_inspect_and_ls(
     *,
     paseo: str = "paseo",
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[Callable[[str], dict[str, Any]], Callable[[str], list[dict[str, Any]]]]:
     """Build local Paseo inspect and label-listing callbacks via `ade_send_guard`."""
     probe_env = dict(os.environ if env is None else env)

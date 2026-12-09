@@ -710,8 +710,19 @@ def check_control_target(guard, env: dict, target: str, behavior: str) -> str | 
     return None
 
 
-def _split_simple_commands(command: str) -> list[list[str]]:
-    """Split a shell command (after stripping heredocs/comments) into simple-command token lists."""
+_PERMIT_SHELL_KEYWORDS = frozenset({
+    "if", "then", "elif", "else", "fi", "do", "done", "while", "until", "for", "in", "!", "{", "}", "time",
+})
+_PERMIT_PLAIN_WRAPPERS = frozenset({"command", "exec", "nohup", "rtk", "builtin"})
+_PERMIT_TIMEOUT_VAL_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+
+
+def _split_simple_commands(command: str) -> tuple[list[list[str]], str]:
+    """Split a shell command (after stripping heredocs/comments) into simple-command token lists.
+
+    Returns `(commands, error)`. A non-empty `error` indicates a tokenization failure (e.g. unclosed
+    quote) so security-sensitive callers like the permit guard can fail closed.
+    """
     text = strip_comments(strip_heredocs(command))
     lex = shlex.shlex(text, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
@@ -726,47 +737,144 @@ def _split_simple_commands(command: str) -> list[list[str]]:
                     cur = []
             else:
                 cur.append(tok)
-    except ValueError:
+    except ValueError as exc:
         if cur:
             cmds.append(cur)
+        return cmds, f"shell tokenization error ({exc})"
     if cur:
         cmds.append(cur)
-    return cmds
+    return cmds, ""
 
 
-def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None) -> str | None:
+def _strip_shell_redirections(words: list[str]) -> list[str]:
+    """Remove shell redirection tokens (e.g. `2>&1`, `>/tmp/out`, `2>/dev/null`) using `_after_redirect`."""
+    cleaned: list[str] = []
+    i = 0
+    while i < len(words):
+        nxt = _after_redirect(words, i, shell=True)
+        if nxt is not None:
+            i = nxt
+            continue
+        cleaned.append(words[i])
+        i += 1
+    return cleaned
+
+
+def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, _depth: int = 0) -> str | None:
     """Return a denial reason if a Bash command invokes `paseo permit allow|deny` improperly."""
     if "permit" not in command:
         return None
+    if _depth > 4:
+        return "Blocked by archived_send_gate: nested shell depth exceeded while checking `paseo permit`; failing closed."
     sys.path.insert(0, str(BIN))
     import ade_permit_guard as pguard  # noqa: PLC0415
 
     proc_env = os.environ if env is None else env
-    for words in _split_simple_commands(command):
+    cmds, tok_err = _split_simple_commands(command)
+    if tok_err:
+        return f"Blocked by archived_send_gate: could not parse Bash command mentioning `permit` ({tok_err}); failing closed."
+
+    for raw_words in cmds:
+        words = _strip_shell_redirections(raw_words)
         if not words:
             continue
         i = 0
         inline_override: str | None = None
-        while i < len(words) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i]):
-            k, _, v = words[i].partition("=")
-            if k == pguard.ALLOW_PEER_PERMIT_ENV:
-                inline_override = v
-            i += 1
-        if i < len(words) and Path(words[i]).name == "env":
-            i += 1
-            while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
-                if words[i] in ("-u", "-C", "-S") and i + 1 < len(words):
-                    i += 2
-                    continue
-                if "=" in words[i] and not words[i].startswith("-"):
-                    k, _, v = words[i].partition("=")
-                    if k == pguard.ALLOW_PEER_PERMIT_ENV:
-                        inline_override = v
+        inline_host: str | None = None
+        inline_home: str | None = None
+        unset_sender = False
+
+        # Peel shell keywords, env assignments, and transparent wrappers (`command`, `exec`, `nohup`, `timeout`, `env`, `genv`, `rtk`).
+        progressed = True
+        while progressed and i < len(words):
+            progressed = False
+            while i < len(words) and words[i] in _PERMIT_SHELL_KEYWORDS:
                 i += 1
+                progressed = True
+            while i < len(words) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[i]):
+                k, _, v = words[i].partition("=")
+                if k == pguard.ALLOW_PEER_PERMIT_ENV:
+                    inline_override = v
+                elif k == "PASEO_HOST":
+                    inline_host = v or inline_host
+                elif k == "PASEO_HOME":
+                    inline_home = v or inline_home
+                i += 1
+                progressed = True
+            if i >= len(words):
+                break
+            base = Path(words[i]).name
+            if base in ("env", "genv"):
+                i += 1
+                progressed = True
+                while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+                    if words[i] == "--":
+                        i += 1
+                        break
+                    if words[i] == "-u" and i + 1 < len(words):
+                        if words[i + 1] == "PASEO_AGENT_ID":
+                            unset_sender = True
+                        i += 2
+                        continue
+                    if words[i] in ("-C", "-S") and i + 1 < len(words):
+                        i += 2
+                        continue
+                    if "=" in words[i] and not words[i].startswith("-"):
+                        k, _, v = words[i].partition("=")
+                        if k == pguard.ALLOW_PEER_PERMIT_ENV:
+                            inline_override = v
+                        elif k == "PASEO_HOST":
+                            inline_host = v or inline_host
+                        elif k == "PASEO_HOME":
+                            inline_home = v or inline_home
+                    i += 1
+            elif base in _PERMIT_PLAIN_WRAPPERS:
+                i += 1
+                progressed = True
+                while i < len(words) and words[i].startswith("-"):
+                    if words[i] == "--":
+                        i += 1
+                        break
+                    i += 1
+            elif base == "timeout":
+                i += 1
+                progressed = True
+                while i < len(words) and words[i].startswith("-"):
+                    if words[i] == "--":
+                        i += 1
+                        break
+                    if words[i] in _PERMIT_TIMEOUT_VAL_OPTS and i + 1 < len(words):
+                        i += 2
+                        continue
+                    i += 1
+                if i < len(words):
+                    i += 1  # duration argument
+
         if i >= len(words):
             continue
         cmd_name = Path(words[i]).name
         if cmd_name in NO_RUN:
+            continue
+        if cmd_name in SHELLS:
+            # Inspect nested `bash -c "..."` / `sh -c "..."` commands recursively.
+            j = i + 1
+            while j < len(words):
+                if words[j] in ("-c", "-lc", "-ec", "-euo") or (
+                    words[j].startswith("-") and not words[j].startswith("--") and "c" in words[j][1:]
+                ):
+                    if j + 1 < len(words):
+                        sub_env = dict(proc_env)
+                        if unset_sender:
+                            sub_env.pop("PASEO_AGENT_ID", None)
+                        if inline_host:
+                            sub_env["PASEO_HOST"] = inline_host
+                        if inline_home:
+                            sub_env["PASEO_HOME"] = inline_home
+                        sub_reason = _permit_reason_for_bash(words[j + 1], env=sub_env, _depth=_depth + 1)
+                        if sub_reason:
+                            return sub_reason
+                    break
+                j += 1
             continue
         if cmd_name != "paseo":
             continue
@@ -774,16 +882,20 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None) -> 
         if pcmd.verb is None:
             continue
         inspect_fn, ls_label_fn = pguard.default_inspect_and_ls(env=dict(proc_env))
+        eff_remote = pcmd.remote_host or inline_host or (proc_env.get("PASEO_HOST") or "").strip() or None
+        eff_home = pcmd.paseo_home or inline_home
+        eff_sender = "" if unset_sender else proc_env.get("PASEO_AGENT_ID")
         dec = pguard.check_permit_call(
             pcmd.target,
             pcmd.request_id,
             allow_all=pcmd.allow_all,
-            sender=proc_env.get("PASEO_AGENT_ID"),
+            input_json=pcmd.input_json,
+            sender=eff_sender,
             require_agent_caller=True,
             inspect=inspect_fn,
             ls_label=ls_label_fn,
-            remote_host=pcmd.remote_host,
-            paseo_home=pcmd.paseo_home,
+            remote_host=eff_remote,
+            paseo_home=eff_home,
             parse_error=pcmd.parse_error,
             allow_peer_override=inline_override or proc_env.get(pguard.ALLOW_PEER_PERMIT_ENV),
         )
