@@ -43,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_send_guard as sg  # noqa: E402
 
 ALLOW_PEER_PERMIT_ENV = "ADE_ALLOW_PEER_PERMIT"  # <target_uuid>:<req_id>; never overrides elicitation
+PASEO_BIN_ENV = "ADE_PERMIT_GUARD_PASEO"  # explicit paseo binary override for CLI probes (tests, no PATH reordering)
 EXIT_REFUSED = 4
 
 AGENT_SESSION_ENV_MARKERS = (
@@ -527,16 +528,77 @@ def check_permit_call(
     )
 
 
+def _merge_raw_pending_permissions(
+    record: dict[str, Any],
+    raw_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Enrich `PendingPermissions` with full kind-preserving `request` dicts from `list_pending_permissions()`."""
+    target_id = record.get("Id")
+    by_id: dict[str, dict[str, Any]] = {}
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        if target_id and entry.get("agentId") and entry.get("agentId") != target_id:
+            continue
+        req = entry.get("request")
+        if isinstance(req, dict):
+            req_id = next((req[k] for k in ("id", "Id", "requestId") if isinstance(req.get(k), str) and req[k]), "")
+            if req_id:
+                by_id[req_id] = req
+    if not by_id:
+        return record
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in record.get("PendingPermissions") or []:
+        if not isinstance(item, dict):
+            continue
+        iid = next((item[k] for k in ("id", "Id", "requestId") if isinstance(item.get(k), str) and item[k]), "")
+        if iid and iid in by_id:
+            merged.append({**item, **by_id[iid]})
+            seen.add(iid)
+        else:
+            merged.append(item)
+    for req_id, req in by_id.items():
+        if req_id not in seen:
+            merged.append(req)
+    return {**record, "PendingPermissions": merged}
+
+
 def default_inspect_and_ls(
     *,
     paseo: str = "paseo",
     env: Mapping[str, str] | None = None,
 ) -> tuple[Callable[[str], dict[str, Any]], Callable[[str], list[dict[str, Any]]]]:
-    """Build local Paseo inspect and label-listing callbacks via `ade_send_guard`."""
+    """Build local Paseo inspect and label-listing callbacks via `ade_send_guard`.
+
+    In daemon mode, enriches `PendingPermissions` from `PaseoClient.list_pending_permissions()` so
+    `kind` (`question`, `plan`, `mode`, `other`, `tool`) is preserved rather than stripped by
+    `snapshot_to_inspect_dict()`. When `ADE_PERMIT_GUARD_PASEO` is set, uses that explicit binary
+    path for CLI probes instead of relying on `PATH` ordering.
+    """
     probe_env = dict(os.environ if env is None else env)
+    explicit_bin = (probe_env.get(PASEO_BIN_ENV) or "").strip()
     pc_mod = getattr(sg, "paseo_client", None)
-    use_daemon = pc_mod is not None and pc_mod.transport_mode(env=probe_env) == "daemon"
-    paseo_bin = "paseo" if use_daemon else paseo
-    inspect = sg.paseo_inspect(paseo_bin, env=probe_env)
+    use_daemon = (not explicit_bin) and pc_mod is not None and pc_mod.transport_mode(env=probe_env) == "daemon"
+    paseo_bin = "paseo" if use_daemon else (explicit_bin or paseo)
+    base_inspect = sg.paseo_inspect(paseo_bin, env=probe_env)
     ls_label = sg.paseo_ls_label(paseo_bin, env=probe_env)
-    return inspect, ls_label
+
+    if not use_daemon or pc_mod is None:
+        return base_inspect, ls_label
+
+    client = None
+
+    def kind_preserving_inspect(ident: str) -> dict[str, Any]:
+        nonlocal client
+        rec = base_inspect(ident)
+        if not isinstance(rec, dict):
+            return rec
+        if not rec.get("PendingPermissions"):
+            return rec
+        if client is None:
+            client = pc_mod.PaseoClient(env=probe_env, timeout=10)
+        raw_perms = client.list_pending_permissions()
+        return _merge_raw_pending_permissions(rec, raw_perms)
+
+    return kind_preserving_inspect, ls_label

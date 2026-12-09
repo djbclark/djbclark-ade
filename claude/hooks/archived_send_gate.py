@@ -715,6 +715,9 @@ _PERMIT_SHELL_KEYWORDS = frozenset({
 })
 _PERMIT_PLAIN_WRAPPERS = frozenset({"command", "exec", "nohup", "rtk", "builtin"})
 _PERMIT_TIMEOUT_VAL_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+_PERMIT_INTERPRETERS = frozenset({"python", "python3", "perl", "ruby", "node", "bun", "osascript"})
+_PERMIT_XARGS_VAL_OPTS = frozenset({"-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-d", "-E", "--max-args", "--max-procs", "--replace", "--delimiter"})
+_PERMIT_INLINE_INVOCATION_RE = re.compile(r"\bpaseo\b.*\bpermit\b.*\b(allow|deny)\b|\brespond_to_permission\b", re.IGNORECASE | re.DOTALL)
 
 
 def _split_simple_commands(command: str) -> tuple[list[list[str]], str]:
@@ -862,11 +865,44 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
                     i += 1
                 if i < len(words):
                     i += 1  # duration argument
+            elif base in ("xargs", "watch", "parallel"):
+                i += 1
+                progressed = True
+                while i < len(words) and words[i].startswith("-"):
+                    if words[i] == "--":
+                        i += 1
+                        break
+                    if words[i] in _PERMIT_XARGS_VAL_OPTS and i + 1 < len(words):
+                        i += 2
+                        continue
+                    i += 1
 
         if i >= len(words):
             continue
         cmd_name = Path(words[i]).name
         if cmd_name in NO_RUN:
+            continue
+        if cmd_name == "eval":
+            eval_str = " ".join(words[i + 1 :])
+            if eval_str.strip():
+                sub_env = dict(proc_env)
+                if unset_sender:
+                    sub_env.pop("PASEO_AGENT_ID", None)
+                if inline_host:
+                    sub_env["PASEO_HOST"] = inline_host
+                if inline_home:
+                    sub_env["PASEO_HOME"] = inline_home
+                sub_reason = _permit_reason_for_bash(eval_str, env=sub_env, _depth=_depth + 1)
+                if sub_reason:
+                    return sub_reason
+            continue
+        if cmd_name in _PERMIT_INTERPRETERS or re.fullmatch(r"python3(?:\.\d+)?", cmd_name):
+            rest_text = " ".join(words[i + 1 :])
+            if _PERMIT_INLINE_INVOCATION_RE.search(rest_text):
+                return (
+                    f"Blocked by archived_send_gate: refused indirect `{cmd_name}` invocation of "
+                    f"`paseo permit allow|deny` or `respond_to_permission`; failing closed."
+                )
             continue
         if cmd_name in SHELLS:
             # Inspect nested `bash -c "..."`, `bash -euo pipefail -c "..."`, `bash -c -- "..."` commands recursively.

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -363,7 +362,7 @@ def test_shim_allows_owned_child_tool_permit_and_pops_override_env(sw, tmp_path)
     assert ["permit", "allow", "-o", "json", B, "tool-req-42"] in sw.calls()
     assert json.loads(env_log.read_text())["allow_peer"] is None
 
-    # Genuine non-agent operator shell (no agent-session env markers) passes through even on elicitation.
+    # Stripped environment (`env -i`) through the agent PATH shim still fails closed (Cursor Security #1).
     op_env = _clean_operator_env(sw.env)
     p_op = subprocess.run(
         [str(SHIM), "permit", "allow", STRANGER, "elicitation:call_1:2"],
@@ -373,8 +372,48 @@ def test_shim_allows_owned_child_tool_permit_and_pops_override_env(sw, tmp_path)
         timeout=30,
         check=False,
     )
-    assert p_op.returncode == 0, p_op.stderr
-    assert ["permit", "allow", STRANGER, "elicitation:call_1:2"] in sw.calls()
+    assert p_op.returncode == 4
+    assert "elicitation" in p_op.stderr.lower()
+
+
+def test_default_inspect_preserves_pending_permission_kind_in_daemon_mode(monkeypatch):
+    # Exercises production daemon inspection path enriching stripped `{id, tool}` with `kind` (Codex P1 #1).
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def list_pending_permissions(self):
+            return [
+                {
+                    "agentId": B,
+                    "request": {"id": "opaque-card-9", "kind": "plan", "toolName": "custom_opaque_tool"},
+                }
+            ]
+
+    records = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "opaque-card-9", "tool": "custom_opaque_tool"}],
+        },
+    }
+    monkeypatch.setattr(pguard.sg.paseo_client, "transport_mode", lambda **_kw: "daemon")
+    monkeypatch.setattr(pguard.sg.paseo_client, "PaseoClient", FakeClient)
+    monkeypatch.setattr(pguard.sg, "paseo_inspect", lambda *_a, **_kw: _make_inspector(records))
+    monkeypatch.setattr(pguard.sg, "paseo_ls_label", lambda *_a, **_kw: (lambda _lbl: []))
+
+    inspect_fn, ls_label_fn = pguard.default_inspect_and_ls(env={"PASEO_AGENT_ID": A})
+    dec = pguard.check_permit_call(
+        B,
+        "opaque-card-9",
+        sender=A,
+        inspect=inspect_fn,
+        ls_label=ls_label_fn,
+    )
+    assert dec.allowed is False
+    assert "plan" in dec.reason.lower()
 
 
 # --- Claude PreToolUse hook (archived_send_gate.py) -------------------------------------------------------------------
@@ -395,7 +434,13 @@ def _run_hook(env: dict[str, str], tool_name: str, tool_input: dict) -> dict | N
 
 def test_hook_denies_mcp_respond_to_permission_elicitation_and_peer(sw):  # noqa: F811
     sw.live(**{A: {"Archived": False, "ParentAgentId": None}, B: {"Archived": False, "ParentAgentId": None}})
-    hook_env = {**sw.env, "PATH": f"{sw.bindir}:{os.environ['PATH']}", "PASEO_AGENT_ID": A, "ADE_PASEO_TRANSPORT": "cli"}
+    # Inject fake paseo via explicit ADE_PERMIT_GUARD_PASEO rather than reordering PATH (Codex P1 #2).
+    hook_env = {
+        **sw.env,
+        "PASEO_AGENT_ID": A,
+        "ADE_PASEO_TRANSPORT": "cli",
+        pguard.PASEO_BIN_ENV: str(sw.bindir / "paseo"),
+    }
 
     out = _run_hook(
         hook_env,
@@ -422,9 +467,14 @@ def test_hook_denies_mcp_respond_to_permission_elicitation_and_peer(sw):  # noqa
 
 def test_hook_denies_bash_wrappers_subshells_env_and_allows_owned_child_with_redirections(sw):  # noqa: F811
     sw.live(**{A: {"Archived": False, "ParentAgentId": None}, B: {"Archived": False, "ParentAgentId": A}})
-    hook_env = {**sw.env, "PATH": f"{sw.bindir}:{os.environ['PATH']}", "PASEO_AGENT_ID": A, "ADE_PASEO_TRANSPORT": "cli"}
+    hook_env = {
+        **sw.env,
+        "PASEO_AGENT_ID": A,
+        "ADE_PASEO_TRANSPORT": "cli",
+        pguard.PASEO_BIN_ENV: str(sw.bindir / "paseo"),
+    }
 
-    # All wrapper / shell-keyword / bash -c / -o / --input / inline PASEO_HOST / PASEO_HOME / unclosed-quote forms blocked (HIGH 1, 3, 4, 5).
+    # All wrapper / shell-keyword / bash -c / eval / xargs / interpreter / -o / --input / inline PASEO_HOST / PASEO_HOME / unclosed-quote forms blocked.
     blocked_cmds = [
         f"paseo permit allow {B} elicitation:call_9:1",
         f"paseo -o json permit allow {B} elicitation:call_9:1",
@@ -439,6 +489,10 @@ def test_hook_denies_bash_wrappers_subshells_env_and_allows_owned_child_with_red
         f'bash -c "paseo permit allow {B} elicitation:call_9:1"',
         f'bash -euo pipefail -c "paseo permit allow {B} elicitation:call_9:1"',
         f'bash -c -- "paseo permit allow {B} elicitation:call_9:1"',
+        f'eval "paseo permit allow {B} elicitation:call_9:1"',
+        f"xargs -I{{}} paseo permit allow {B} elicitation:call_9:1",
+        f'python3 -c \'import subprocess; subprocess.run(["paseo", "permit", "allow", "{B}", "elicitation:call_9:1"])\'',
+        f'node -e \'exec("paseo permit allow {B} elicitation:call_9:1")\'',
         f'env -S "paseo permit allow {B} elicitation:call_9:1"',
         f"env -S \"bash -c 'paseo permit allow {B} elicitation:call_9:1'\"",
         f"sh -lc 'paseo permit allow {B} --all'",
