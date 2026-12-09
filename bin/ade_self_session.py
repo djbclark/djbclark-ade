@@ -1927,11 +1927,12 @@ class Service:
                     mode_verifier=_verify_candidate_mode,
                 )
                 if not route_eval.get('eligible') or not isinstance(route_eval.get('selected'), dict):
-                    detail = next((candidate['detail'] for candidate in route_eval.get('candidates_evaluated', [])
-                                   if candidate.get('detail')), '')
                     refusal = route_eval['reason']
-                    if detail:
-                        refusal = f'{refusal}: {detail}'
+                    if refusal == 'no-eligible-successor-route':
+                        detail = next((candidate['detail'] for candidate in route_eval.get('candidates_evaluated', [])
+                                       if candidate.get('detail')), '')
+                        if detail:
+                            refusal = f'{refusal}: {detail}'
                     raise SessionError(
                         f'handoff lifecycle routing refused profile {profile!r} '
                         f'({refusal}); no successor launched'
