@@ -54,6 +54,7 @@ DEFAULT_LOG = Path(".local/state/djbclark-ade/send-guard-overrides.jsonl")
 EXIT_REFUSED = 4  # the ADE report class for "blocked"
 EXIT_REDIRECT = 3  # send to the decision's target, not to the one asked for
 MAX_PARENT_HOPS = 8  # a worker's worker's worker ...: further up is no proof
+SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
 @dataclass(frozen=True)
@@ -521,6 +522,74 @@ def _check_fleet_lead_fence(
     return None
 
 
+def _local_server_id(env=None, *, home: Path | None = None) -> str | None:
+    """Read local Paseo serverId from `ADE_LOCAL_SERVER_ID` or `~/.paseo/server-id`."""
+    env_map = os.environ if env is None else env
+    explicit = (env_map.get("ADE_LOCAL_SERVER_ID") or "").strip()
+    if explicit and SERVER_ID_RE.fullmatch(explicit):
+        return explicit
+    eff_home = home
+    if eff_home is None and env_map.get("HOME"):
+        eff_home = Path(env_map["HOME"]).expanduser()
+    base_home = eff_home or Path.home()
+    paseo_home = Path(env_map.get("PASEO_HOME") or (base_home / ".paseo")).expanduser()
+    try:
+        sid = (paseo_home / "server-id").read_text(encoding="utf-8").strip()
+        if sid and SERVER_ID_RE.fullmatch(sid):
+            return sid
+    except OSError:
+        pass
+    return None
+
+
+def _verify_fleet_redirect(
+    decision: Decision,
+    *,
+    paseo: str,
+    env,
+    home: Path | None = None,
+    cli_paseo: str | None = None,
+) -> Decision:
+    """Verify a fleet-lead redirect's successor on its owning daemon before allowing redirect (fail closed).
+
+    Prevents redirecting a predecessor send into an archived successor (which would un-archive and run it)
+    or bypassing remote inspection when the successor's daemon is unreachable or unknown.
+    """
+    if decision.action != REDIRECT:
+        return decision
+    succ_id = decision.target
+    srv_id = decision.target_server_id
+    if srv_id is not None and not SERVER_ID_RE.fullmatch(srv_id):
+        return Decision(REFUSE, succ_id, f"invalid cross-host target_server_id {srv_id!r}")
+    local_srv = _local_server_id(env, home=home)
+    is_remote = bool(srv_id and (local_srv is None or srv_id != local_srv))
+    inspect_bin = (cli_paseo or paseo) if is_remote else paseo
+    inspect_fn = paseo_inspect(inspect_bin, env=env, remote_host=srv_id if is_remote else None)
+    where = f" on {srv_id!r}" if is_remote else " locally"
+    try:
+        rec = _record(inspect_fn, succ_id)
+    except Exception as exc:  # noqa: BLE001 - fail closed when successor state cannot be verified
+        return Decision(
+            REFUSE,
+            succ_id,
+            f"cannot verify fleet redirect successor {succ_id}{where} ({type(exc).__name__}); refusing fail-closed",
+        )
+    if rec is None:
+        return Decision(
+            REFUSE,
+            succ_id,
+            f"fleet redirect successor {succ_id} is unknown{where}; refusing fail-closed",
+        )
+    if rec.get("Archived") is not False:
+        return Decision(
+            REFUSE,
+            succ_id,
+            f"fleet redirect successor {succ_id}{where} is archived (or Archived unreadable): "
+            "a redirected send would un-archive and run it (ls-02)",
+        )
+    return decision
+
+
 def _guard_remote(
     target: str,
     *,
@@ -534,6 +603,7 @@ def _guard_remote(
     state_dir: Path | None = None,
     home: Path | None = None,
     fleet_leads: list[dict] | None = None,
+    cli_paseo: str | None = None,
 ) -> Decision:
     """Guard a `--host <remote_host>` send (CRITICAL-3 / ls-02 / Phase 2D): check `ADE_FLEET_LEADS_V1` transferring
     fences and cross-host redirects, then inspect the target directly on the remote daemon and fail closed (`REFUSE`,
@@ -544,7 +614,7 @@ def _guard_remote(
         return Decision(REFUSE, target, "empty --host selector: refusing remote send fail-closed (ls-02)")
     lead_dec = _check_fleet_lead_fence(target, env=env, home=home, fleet_leads=fleet_leads)
     if lead_dec is not None:
-        return lead_dec
+        return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=home, cli_paseo=cli_paseo)
     remote_inspect = paseo_inspect(paseo, env=env, remote_host=remote_host)
     try:
         record = _record(remote_inspect, target)
@@ -561,7 +631,7 @@ def _guard_remote(
     if ident != target:
         lead_dec2 = _check_fleet_lead_fence(ident, env=env, home=home, fleet_leads=fleet_leads)
         if lead_dec2 is not None:
-            return lead_dec2
+            return _verify_fleet_redirect(lead_dec2, paseo=paseo, env=env, home=home, cli_paseo=cli_paseo)
     if record.get("Archived") is True and not (allow is True or allow == ident):
         # Check whether the sender owns this remote worker via remote ade.lead=<lineage> label.
         ls_remote = paseo_ls_label(paseo, env=env, remote_host=remote_host)
@@ -614,10 +684,11 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     env = os.environ if env is None else env
     eff_home = Path(kw["home"]) if kw.get("home") is not None else None
     fleet_leads = kw.pop("fleet_leads", None)
+    cli_paseo = kw.pop("cli_paseo", None)
     leads = _read_fleet_leads(env, home=eff_home) if fleet_leads is None else fleet_leads
     lead_dec = _check_fleet_lead_fence(target, env=env, home=eff_home, fleet_leads=leads)
     if lead_dec is not None:
-        return lead_dec
+        return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     message_owner = _coord().message_owner  # active or draining role owner (a drained owner must get "archive now")
     allow = env.get(ALLOW_ENV) or False
     try:
@@ -630,7 +701,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         if enrolled is not None:
             enrolled_fence = _check_fleet_lead_fence(enrolled, env=env, home=eff_home, fleet_leads=leads)
             if enrolled_fence is not None:
-                return enrolled_fence
+                return _verify_fleet_redirect(enrolled_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
             try:
                 record = paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled)
             except LookupError:
@@ -683,6 +754,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             state_dir=kw.get("state_dir"),
             home=eff_home,
             fleet_leads=leads,
+            cli_paseo=cli_paseo,
         )
     inspect_fn = _cached(paseo_inspect(paseo, env=env))
     if leads and not target.startswith("-") and not succ.UUID_RE.fullmatch(target):
@@ -693,7 +765,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         if rec is not None and isinstance(rec.get("Id"), str):
             ident_fence = _check_fleet_lead_fence(rec["Id"], env=env, home=eff_home, fleet_leads=leads)
             if ident_fence is not None:
-                return ident_fence
+                return _verify_fleet_redirect(ident_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     if "find_candidates" not in kw:
         kw["find_candidates"] = lambda rec: lead_of.candidates_hint_for_refusal(
             rec,
@@ -709,7 +781,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     if leads and d.action == REDIRECT:
         after_fence = _check_fleet_lead_fence(d.target, env=env, home=eff_home, fleet_leads=leads)
         if after_fence is not None:
-            return after_fence
+            return _verify_fleet_redirect(after_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     if d.replaced_by:
         log_override(d, log_path, source)
     if d.resumed:
