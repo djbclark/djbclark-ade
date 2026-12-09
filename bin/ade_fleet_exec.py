@@ -490,6 +490,188 @@ def resolve_shadow_dir(origin_host: str, repo_slug: str, wt_hash: str) -> Path:
     return target
 
 
+TRUSTED_REMOTE_OWNERS = ("djbclark", "frdminc")
+
+
+def is_safe_remote_url(url: str) -> bool:
+    """Reject option-shaped, file://, ext::, or local-path URLs."""
+    u = (url or "").strip()
+    if not u or u.startswith("-"):
+        return False
+    return u.startswith(("https://", "git@", "ssh://"))
+
+
+def is_trusted_remote_url(url: str) -> bool:
+    """True when URL belongs to djbclark, frdminc, or forgejo.mit.edu/djbclark (HTTPS or SSH)."""
+    u = (url or "").strip()
+    if not u or u.startswith("-"):
+        return False
+    m_gh = re.match(
+        r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        u,
+    )
+    if m_gh:
+        return m_gh.group(1).lower() in TRUSTED_REMOTE_OWNERS
+    m_fg = re.match(
+        r"^(?:https://forgejo\.mit\.edu/|git@forgejo\.mit\.edu:|ssh://git@forgejo\.mit\.edu/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        u,
+    )
+    if m_fg:
+        return m_fg.group(1).lower() == "djbclark"
+    return False
+
+
+def _validate_origin_url(origin_url: str, *, allow_any_origin: bool = False) -> None:
+    u = (origin_url or "").strip()
+    if not u or u.startswith("-"):
+        raise FleetExecError("UNSAFE_ORIGIN", f"option-shaped or empty origin_url refused: {origin_url!r}", EX_SECURITY)
+    if allow_any_origin:
+        return
+    if not is_safe_remote_url(u):
+        raise FleetExecError("UNSAFE_ORIGIN", f"unsafe origin_url refused: {origin_url!r}", EX_SECURITY)
+    if not is_trusted_remote_url(u):
+        raise FleetExecError(
+            "UNTRUSTED_ORIGIN",
+            f"untrusted origin_url refused: {origin_url!r} (must belong to djbclark, frdminc, or forgejo.mit.edu/djbclark)",
+            EX_SECURITY,
+        )
+
+
+def _validate_shadow_symlink_target(root: Path, rel: str, raw_target: str, *, resolve_disk: bool = True) -> None:
+    """Validate a single symlink's target stays strictly inside shadow root and avoids .git/secret paths."""
+    if "\x00" in raw_target:
+        raise FleetExecError("UNSAFE_SYMLINK", f"NUL byte in symlink target {rel!r}", EX_SECURITY)
+    if os.path.isabs(raw_target):
+        raise FleetExecError("UNSAFE_SYMLINK", f"absolute symlink refused in shadow: {rel!r} -> {raw_target!r}", EX_SECURITY)
+    p = root / rel
+    lex = Path(os.path.normpath(str(p.parent / raw_target)))
+    if not _is_within_root(root, lex):
+        raise FleetExecError("UNSAFE_SYMLINK", f"escaping symlink refused in shadow: {rel!r} -> {raw_target!r}", EX_SECURITY)
+    lex_parts = lex.relative_to(root).parts
+    if any(part.lower() == ".git" for part in lex_parts):
+        raise FleetExecError("UNSAFE_SYMLINK", f"symlink into .git refused in shadow: {rel!r} -> {raw_target!r}", EX_SECURITY)
+    pat_lex = _matches_secret_pattern(str(Path(*lex_parts)), allow_safe_template=True) if lex_parts else None
+    if pat_lex:
+        raise FleetExecError("UNSAFE_SYMLINK", f"symlink to secret pattern {pat_lex} refused: {rel!r}", EX_SECURITY)
+    target_to_resolve = p if resolve_disk else lex
+    try:
+        resolved = target_to_resolve.resolve(strict=False)
+    except OSError as exc:
+        raise FleetExecError("UNSAFE_SYMLINK", f"unresolvable symlink {rel!r}: {exc}", EX_SECURITY) from exc
+    if not _is_within_root(root, resolved):
+        raise FleetExecError("UNSAFE_SYMLINK", f"realpath-escaping symlink refused in shadow: {rel!r} -> {raw_target!r}", EX_SECURITY)
+    rel_target_parts = resolved.relative_to(root).parts
+    if any(part.lower() == ".git" for part in rel_target_parts):
+        raise FleetExecError("UNSAFE_SYMLINK", f"symlink into .git refused in shadow: {rel!r} -> {raw_target!r}", EX_SECURITY)
+    pat = _matches_secret_pattern(str(Path(*rel_target_parts)), allow_safe_template=True) if rel_target_parts else None
+    if pat:
+        raise FleetExecError("UNSAFE_SYMLINK", f"symlink to secret pattern {pat} refused: {rel!r}", EX_SECURITY)
+
+
+def _screen_patch_paths(shadow_dir: Path, patch_bytes: bytes, *, label: str) -> None:
+    """Refuse patches that touch .git, preserved env dirs (.venv/node_modules/target/.gradle), or traversal paths before git apply."""
+    r = _git(shadow_dir, ["apply", "--numstat", "-z"], check=False, text=False, input_data=patch_bytes)
+    if r.returncode != 0:
+        raise FleetExecError(
+            f"APPLY_{label.upper()}_FAILED",
+            f"{label} patch inspection failed: {r.stderr.decode(errors='replace')[:200]}",
+            1,
+        )
+    tokens = r.stdout.split(b"\x00")
+    touched: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if not tok:
+            continue
+        parts_tab = tok.split(b"\t", 2)
+        if len(parts_tab) < 3:
+            continue
+        path_bytes = parts_tab[2]
+        if path_bytes == b"":
+            # Rename/copy in `-z` numstat: two following NUL-terminated paths (old, new).
+            for _ in range(2):
+                if idx < len(tokens):
+                    if tokens[idx]:
+                        touched.append(tokens[idx].decode("utf-8", errors="surrogateescape"))
+                    idx += 1
+        else:
+            touched.append(path_bytes.decode("utf-8", errors="surrogateescape"))
+
+    blocked_dirs = set(PRESERVED_ENV_DIRS)
+    for rel in touched:
+        if rel.startswith("/") or rel.startswith("\\"):
+            raise FleetExecError("UNSAFE_PATCH_PATH", f"{label} patch touches absolute path {rel!r}", EX_SECURITY)
+        p_parts = Path(rel).parts
+        if ".." in p_parts:
+            raise FleetExecError("UNSAFE_PATCH_PATH", f"{label} patch touches traversal path {rel!r}", EX_SECURITY)
+        for part in p_parts:
+            if part.lower() == ".git" or part in blocked_dirs:
+                raise FleetExecError(
+                    "UNSAFE_PATCH_PATH",
+                    f"{label} patch touches protected directory {part!r} via {rel!r}",
+                    EX_SECURITY,
+                )
+
+
+def _screen_shadow_symlinks(shadow_dir: Path) -> None:
+    """Screen all mode-120000 index blob targets (independently of working tree) and all working-tree symlinks."""
+    root = shadow_dir.resolve()
+
+    # 1. Mode 120000 symlinks in the git index (NUL-delimited; validate each index blob target independently
+    # so an unstaged edit cannot shadow an unsafe staged symlink target).
+    st_r = _git(shadow_dir, ["ls-files", "--stage", "-z"], check=False, text=False)
+    if st_r.returncode != 0:
+        raise FleetExecError("UNSAFE_SYMLINK", "failed to inspect git index symlinks", EX_SECURITY)
+    for rec in st_r.stdout.split(b"\x00"):
+        if not rec.startswith(b"120000 "):
+            continue
+        tab = rec.find(b"\t")
+        if tab <= 0:
+            continue
+        meta = rec[:tab].decode("ascii", errors="replace").split()
+        rel = rec[tab + 1 :].decode("utf-8", errors="surrogateescape")
+        if len(meta) < 2 or not rel:
+            continue
+        blob_sha = meta[1]
+        blob_r = _git(shadow_dir, ["cat-file", "blob", blob_sha], check=False, text=False)
+        if blob_r.returncode != 0:
+            raise FleetExecError("UNSAFE_SYMLINK", f"unreadable index symlink blob for {rel!r}", EX_SECURITY)
+        raw_idx_target = blob_r.stdout.decode("utf-8", errors="surrogateescape")
+        _validate_shadow_symlink_target(root, rel, raw_idx_target, resolve_disk=False)
+
+    # 2. Working-tree symlinks (catches unstaged patch symlinks), checking symlinks BEFORE pruning .git / preserved env dirs.
+    candidates: set[str] = set()
+    skip_dirs = {".git", *PRESERVED_ENV_DIRS}
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root)
+        kept: list[str] = []
+        for d in dirnames:
+            p = Path(dirpath) / d
+            if p.is_symlink():
+                candidates.add(str(rel_dir / d) if str(rel_dir) != "." else d)
+                continue
+            if d in skip_dirs:
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for f in filenames:
+            p = Path(dirpath) / f
+            if p.is_symlink():
+                candidates.add(str(rel_dir / f) if str(rel_dir) != "." else f)
+
+    for rel in sorted(candidates):
+        p = root / rel
+        if not p.is_symlink():
+            continue
+        try:
+            raw_target = os.readlink(p)
+        except OSError as exc:
+            raise FleetExecError("UNSAFE_SYMLINK", f"unreadable symlink {rel!r}: {exc}", EX_SECURITY) from exc
+        _validate_shadow_symlink_target(root, rel, raw_target, resolve_disk=True)
+
+
 def sync_shadow_worktree(
     shadow_dir: Path,
     *,
@@ -499,10 +681,13 @@ def sync_shadow_worktree(
     staged_patch: bytes | None = None,
     unstaged_patch: bytes | None = None,
     untracked_tar: bytes | None = None,
+    allow_any_origin: bool = False,
 ) -> None:
     """Prepare shadow_dir at exact head_sha + staged index + unstaged diff + filtered untracked files."""
     if not SHA_RE.match(head_sha):
         raise FleetExecError("INVALID_SHA", f"invalid head_sha {head_sha!r}", 2)
+    if origin_url:
+        _validate_origin_url(origin_url, allow_any_origin=allow_any_origin)
     shadow_dir.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(shadow_dir.parent, 0o700)
@@ -512,7 +697,7 @@ def sync_shadow_worktree(
     if not (shadow_dir / ".git").exists():
         if origin_url:
             clone_r = subprocess.run(
-                ["git", "clone", "--no-checkout", origin_url, str(shadow_dir)],
+                ["git", "clone", "--no-checkout", "--", origin_url, str(shadow_dir)],
                 capture_output=True, text=True, timeout=180, check=False,
             )
             if clone_r.returncode != 0:
@@ -564,13 +749,27 @@ def sync_shadow_worktree(
 
     # Apply staged patch to index + working tree, then unstaged patch to working tree (preserves .git/index!).
     if staged_patch:
+        _screen_patch_paths(shadow_dir, staged_patch, label="staged")
         ap1 = _git(shadow_dir, ["apply", "--index", "--binary", "--whitespace=nowarn"], check=False, text=False, input_data=staged_patch)
         if ap1.returncode != 0:
             raise FleetExecError("APPLY_STAGED_FAILED", f"staged git apply failed: {ap1.stderr.decode(errors='replace')[:200]}", 1)
     if unstaged_patch:
+        _screen_patch_paths(shadow_dir, unstaged_patch, label="unstaged")
         ap2 = _git(shadow_dir, ["apply", "--binary", "--whitespace=nowarn"], check=False, text=False, input_data=unstaged_patch)
         if ap2.returncode != 0:
             raise FleetExecError("APPLY_UNSTAGED_FAILED", f"unstaged git apply failed: {ap2.stderr.decode(errors='replace')[:200]}", 1)
+
+    # Post-apply target-side symlink-escape screening (closes HIGH-1: crafted bundle/patch cannot plant escaping symlinks).
+    try:
+        _screen_shadow_symlinks(shadow_dir)
+    except FleetExecError:
+        _git(shadow_dir, ["reset", "--hard", "--quiet", head_sha], check=False)
+        _git(shadow_dir, clean_args, check=False)
+        for keep in PRESERVED_ENV_DIRS:
+            kp = shadow_dir / keep
+            if kp.is_symlink():
+                kp.unlink(missing_ok=True)
+        raise
 
     extracted: list[str] = []
     if untracked_tar:
@@ -603,8 +802,14 @@ def build_exec_env(
         path_val = f"/opt/homebrew/bin:{home}/.local/bin:{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
     else:
         path_val = f"{home}/.local/bin:/etc/profiles/per-user/{os.environ.get('USER', 'djbclark')}/bin:{home}/.nix-profile/bin:/run/current-system/sw/bin:/usr/bin:/bin"
-    venv_bin = shadow_dir / ".venv" / "bin"
-    if venv_bin.is_dir():
+    venv_dir = shadow_dir / ".venv"
+    venv_bin = venv_dir / "bin"
+    if (
+        not venv_dir.is_symlink()
+        and not venv_bin.is_symlink()
+        and venv_bin.is_dir()
+        and _is_within_root(shadow_dir.resolve(), venv_bin.resolve())
+    ):
         path_val = f"{venv_bin}:{path_val}"
     env["PATH"] = path_val
 
