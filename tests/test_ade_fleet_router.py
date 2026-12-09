@@ -752,6 +752,53 @@ def test_capacity_score_oom_zero_not_masked_interactive_load_limit_and_no_zero_c
     assert afr._capacity_score(b_head, bigmac_cfg) > afr._capacity_score(b_inter, bigmac_cfg) + 0.4
 
 
+def test_phase2c_linux_origin_lifts_transport_gate_only_when_rpc_exec_ready() -> None:
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    cands = [{"service": "claude", "provider": "claude", "model": "claude-sonnet-5-5", "rank": 1}]
+
+    # Without rpc_exec_ready on target mac beacon, vps-hub stays blocked with no_phase1_transport_from_linux.
+    hp_off = afr.select_host_for_slice(
+        kind="ui-automation",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="vps-hub",
+        caller_os="linux",
+        online_server_ids={"srv_mac", "srv_bigmac"},
+        caller_rpc_ready=True,
+        now_ts=now_ts,
+    )
+    assert "no_phase1_transport_from_linux" in hp_off.host_candidates_rejected["mac"]
+
+    # With rpc_exec_ready=True on headless mac beacon AND caller_rpc_ready=True, vps-hub routes macOS UI work to mac!
+    snap["beacons"]["mac"]["rpc_exec_ready"] = True
+    hp_on = afr.select_host_for_slice(
+        kind="ui-automation",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="vps-hub",
+        caller_os="linux",
+        online_server_ids={"srv_mac", "srv_bigmac"},
+        caller_rpc_ready=True,
+        now_ts=now_ts,
+    )
+    assert hp_on.target_host == "mac"
+    assert hp_on.is_remote is True
+
+    # If caller coord.sock is down (caller_rpc_ready=False), stays blocked!
+    hp_no_sock = afr.select_host_for_slice(
+        kind="ui-automation",
+        ranked_candidates=cands,
+        snapshot=snap,
+        caller_host="vps-hub",
+        caller_os="linux",
+        online_server_ids={"srv_mac", "srv_bigmac"},
+        caller_rpc_ready=False,
+        now_ts=now_ts,
+    )
+    assert "no_phase1_transport_from_linux" in hp_no_sock.host_candidates_rejected["mac"]
+
+
 
 
 
