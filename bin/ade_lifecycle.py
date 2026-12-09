@@ -683,10 +683,9 @@ def evaluate_handoff_route(
 
 
 # Conservative default context ceilings for non-Claude Paseo providers when `ContextWindow` is not explicitly reported.
-# Antigravity Gemini models expose up to 512k context in Antigravity (`docs/model-routing.md`); Codex defaults to ~272k.
+# Antigravity Gemini models expose up to 512k context in Antigravity (`docs/model-routing.md`).
 NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
     "antigravity": 512_000,
-    "codex": 272_000,
 }
 
 
@@ -1026,6 +1025,99 @@ def _agy_transcript_tokens(paseo_home: Path, agent_id: str | None) -> int | None
     return measured
 
 
+_CODEX_ROLLOUT_TAIL_BYTES = 4 * 1024 * 1024
+_CODEX_SESSION_META_BYTES = 256 * 1024
+
+
+def _codex_rollout_context(stream, session_id: str) -> tuple[int | None, int | None]:
+    """Read the newest complete native usage pair for the active Codex thread."""
+    header = stream.readline(_CODEX_SESSION_META_BYTES + 1)
+    if len(header) > _CODEX_SESSION_META_BYTES:
+        raise ValueError("Codex session metadata exceeds the read limit")
+    meta = json.loads(header)
+    payload = meta.get("payload") if isinstance(meta, dict) else None
+    if not isinstance(payload, dict) or meta.get("type") != "session_meta" or payload.get("id") != session_id:
+        raise ValueError("Codex rollout does not belong to the requested session")
+
+    size = stream.seek(0, os.SEEK_END)
+    offset = max(len(header), size - _CODEX_ROLLOUT_TAIL_BYTES)
+    stream.seek(offset)
+    tail = stream.read(size - offset)
+    if offset > len(header):
+        # The first line may start in the middle of a record.
+        tail = tail.partition(b"\n")[2]
+    # A concurrent writer can leave a truncated final record.
+    lines = tail.split(b"\n")[:-1]
+    for line in reversed(lines):
+        if not any(marker in line for marker in (b'"token_count"', b'"compacted"', b'"context_compacted"')):
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            continue
+        event = record.get("payload")
+        if record.get("type") == "compacted" or (
+            record.get("type") == "event_msg" and isinstance(event, dict) and event.get("type") == "context_compacted"
+        ):
+            return None, None
+        if record.get("type") != "event_msg" or not isinstance(event, dict) or event.get("type") != "token_count":
+            continue
+        info = event.get("info")
+        if info is None:  # Codex also emits token-count events with no measurement.
+            continue
+        if not isinstance(info, dict):
+            return None, None
+        usage = info.get("last_token_usage")
+        used = usage.get("total_tokens") if isinstance(usage, dict) else None
+        maximum = info.get("model_context_window")
+        if type(used) is int and used > 0 and type(maximum) is int and maximum > 0:
+            return used, maximum
+        return None, None
+    return None, None
+
+
+def _codex_context(
+    source: Mapping[str, Any],
+    paseo_home: Path,
+    agent_id: str | None,
+    codex_home: Path,
+) -> tuple[int | None, int | None]:
+    usage = source.get("LastUsage") or source.get("lastUsage")
+    usage = usage if isinstance(usage, Mapping) else {}
+    used = usage.get("ContextWindowUsedTokens", usage.get("contextWindowUsedTokens"))
+    maximum = usage.get("ContextWindowMaxTokens", usage.get("contextWindowMaxTokens"))
+    if type(used) is int and used > 0 and type(maximum) is int and maximum > 0:
+        return used, maximum
+
+    explicit_window = _context_window(source)
+    try:
+        snapshot = _context_agent_snapshot(paseo_home, agent_id, "codex")
+        if snapshot is not None:
+            sessions = set()
+            for key in ("persistence", "runtimeInfo"):
+                block = snapshot.get(key)
+                session = block.get("sessionId") if isinstance(block, dict) else None
+                if isinstance(session, str) and _UUID.fullmatch(session):
+                    sessions.add(session)
+            if len(sessions) != 1:
+                return None, explicit_window
+            session_id = next(iter(sessions))
+            # The configured sessions root may be a symlink. The rollout and dated
+            # directories under it must be regular entries in that trusted root.
+            sessions_root = (codex_home / "sessions").resolve(strict=True)
+            rollouts = list(sessions_root.glob(f"????/??/??/rollout-*-{session_id}.jsonl"))
+            if len(rollouts) != 1:
+                return None, explicit_window
+            with _open_regular_beneath(sessions_root, rollouts[0].relative_to(sessions_root)) as stream:
+                return _codex_rollout_context(stream, session_id)
+    except (OSError, ValueError, RecursionError):
+        return None, explicit_window
+
+    # Older inspect results expose the last input, with cached tokens already
+    # included. Report what is known without inventing a model-wide denominator.
+    reported_input = usage.get("InputTokens", usage.get("inputTokens"))
+    return (reported_input if type(reported_input) is int and reported_input > 0 else None), explicit_window
+
+
 def probe_non_claude_context(
     source: Mapping[str, Any] | None,
     *,
@@ -1033,8 +1125,9 @@ def probe_non_claude_context(
     model: str | None = None,
     agent_id: str | None = None,
     paseo_home: Path | None = None,
+    codex_home: Path | None = None,
 ) -> tuple[int | None, int | None]:
-    """Return context tokens and ceiling, using native transcript usage for Pi and Antigravity."""
+    """Return context tokens and ceiling, preferring provider-native measurements."""
     if not isinstance(source, Mapping):
         return None, None
     prov_raw = provider or (source.get("Provider") if isinstance(source.get("Provider"), str) else None)
@@ -1043,6 +1136,9 @@ def probe_non_claude_context(
         return None, None
     mod_raw = model or (source.get("Model") if isinstance(source.get("Model"), str) else None)
     state_home = paseo_home or Path(os.environ.get("PASEO_HOME") or Path.home() / ".paseo")
+    if prov == "codex":
+        native_home = codex_home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        return _codex_context(source, state_home, agent_id, native_home)
     if prov == "pi":
         snapshot = None
         with contextlib.suppress(OSError, ValueError, RecursionError):

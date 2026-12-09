@@ -4765,6 +4765,7 @@ class Service:
         if context_pct is None and context_tokens is None and isinstance(source, dict):
             probed_tokens, probed_ceiling = ade_lifecycle.probe_non_claude_context(
                 source, provider=current_provider, model=current_model, agent_id=actor_id, paseo_home=self.home,
+                codex_home=Path(self.env.get('CODEX_HOME') or Path.home() / '.codex'),
             )
             context_tokens = probed_tokens
             if context_ceiling is None:
