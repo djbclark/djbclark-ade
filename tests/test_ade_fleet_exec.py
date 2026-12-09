@@ -313,3 +313,54 @@ def test_dotfile_tar_extraction_and_staged_blob_size_cap_and_submodules(tmp_path
     res_sub = afe.screen_worktree_for_sync(repo)
     assert res_sub["ok"] is False
     assert "submodule_unsupported" in res_sub["reason"]
+
+
+def test_sync_shadow_refuses_unsafe_origin_and_post_apply_escaping_symlinks(tmp_path: Path, monkeypatch) -> None:
+    """CRITICAL-1 / HIGH-1 hardening: validate origin_url (no option/file:// injection) and screen post-apply symlinks."""
+    import pytest
+
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+
+    # 1. Option-shaped, file://, and untrusted origin_url values MUST be refused before git clone!
+    shadow = afe.resolve_shadow_dir("bigmac", "demo", "12345678abcd")
+    for bad_origin, code in [
+        ("--upload-pack=touch /tmp/pwn", "UNSAFE_ORIGIN"),
+        ("file:///etc/passwd", "UNSAFE_ORIGIN"),
+        ("/tmp/local-repo", "UNSAFE_ORIGIN"),
+        ("https://github.com/attacker/evil.git", "UNTRUSTED_ORIGIN"),
+    ]:
+        with pytest.raises(afe.FleetExecError) as ei:
+            afe.sync_shadow_worktree(shadow, head_sha=head_sha, origin_url=bad_origin)
+        assert ei.value.code == code
+        assert ei.value.exit_code == afe.EX_SECURITY
+
+    # 2. Crafted unstaged patch planting an escaping symlink MUST be rejected post-apply!
+    bundle = subprocess.run(["git", "-C", str(repo), "bundle", "create", "-", "HEAD"], capture_output=True, check=True).stdout
+    os.symlink("/etc/passwd", repo / "escape.txt")
+    subprocess.run(["git", "-C", str(repo), "add", "escape.txt"], check=True)
+    evil_staged = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", "escape.txt"], check=True)
+
+    shadow2 = afe.resolve_shadow_dir("bigmac", "demo", "fedcba987654")
+    with pytest.raises(afe.FleetExecError) as ei2:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, staged_patch=evil_staged)
+    assert ei2.value.code == "UNSAFE_SYMLINK"
+    assert ei2.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / "escape.txt").exists()
+
+    # 3. Relative escaping symlink into .git/hooks via unstaged patch MUST be rejected!
+    evil_git_link = repo / "hook-link"
+    os.symlink(".git/hooks/pre-commit", evil_git_link)
+    subprocess.run(["git", "-C", str(repo), "add", "hook-link"], check=True)
+    evil_git_patch = subprocess.run(["git", "-C", str(repo), "diff", "--binary", "--cached", "HEAD"], capture_output=True, check=True).stdout
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "-f", "hook-link"], check=True)
+
+    with pytest.raises(afe.FleetExecError) as ei3:
+        afe.sync_shadow_worktree(shadow2, head_sha=head_sha, bundle_bytes=bundle, unstaged_patch=evil_git_patch)
+    assert ei3.value.code == "UNSAFE_SYMLINK"
+    assert ei3.value.exit_code == afe.EX_SECURITY
+    assert not (shadow2 / "hook-link").exists()
+
