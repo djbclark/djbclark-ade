@@ -444,8 +444,8 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         return ""
 
 
-def _resolve_coord_sock_and_gen(env_map, *, home: Path | None = None) -> tuple[Path | None, str | int | None]:
-    """Pure-stdlib `coord.sock` & generation discovery (keeps bundled send-guard closure free of non-stdlib deps)."""
+def _resolve_coord_sock_and_gen(env_map, *, home: Path | None = None) -> tuple[Path | None, str | int | None, bool]:
+    """Pure-stdlib `coord.sock`, generation, and explicit-override flag (keeps bundled guard closure pure stdlib)."""
     eff_home = home
     if eff_home is None and env_map.get("HOME"):
         eff_home = Path(env_map["HOME"]).expanduser()
@@ -474,71 +474,114 @@ def _resolve_coord_sock_and_gen(env_map, *, home: Path | None = None) -> tuple[P
             pass
     explicit = (env_map.get("ADE_FLEET_COORD_SOCK") or "").strip()
     if explicit:
-        return Path(explicit).expanduser(), gen
+        return Path(explicit).expanduser(), gen, True
     if cfg_sock is not None:
-        return cfg_sock, gen
+        return cfg_sock, gen, False
     default_sock = base_home / ".local/state/ade-coord/coord.sock"
-    return (default_sock if default_sock.exists() else None), gen
+    return (default_sock if default_sock.exists() else None), gen, False
 
 
-def _read_fleet_leads(env=None, *, home: Path | None = None) -> list[dict]:
-    """Best-effort bounded pure-stdlib read of `ADE_FLEET_LEADS_V1` records via `coord.sock` (no-op when absent)."""
+def _read_fleet_leads(env=None, *, home: Path | None = None) -> tuple[list[dict] | None, str | None]:
+    """Bounded pure-stdlib read of `ADE_FLEET_LEADS_V1` via `coord.sock`.
+
+    Returns `(leads, None)` on success or absent/unprovisioned store, and `(None, err_code)` when a live
+    or explicitly configured fleet lead authority fails (timeout, broker error, corrupt response) so callers
+    can fail closed instead of allowing sends during an active `transferring` handoff.
+    """
     env_map = os.environ if env is None else env
     if env_map.get("ADE_FLEET_DISABLE_LEADS", "").strip() == "1":
-        return []
+        return [], None
+    sock_path, gen, is_explicit = _resolve_coord_sock_and_gen(env_map, home=home)
+    if sock_path is None:
+        return [], None
     try:
-        sock_path, gen = _resolve_coord_sock_and_gen(env_map, home=home)
-        if sock_path is None:
-            return []
         pst = os.lstat(sock_path.parent)
         if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
-            return []
+            return (None, "fleet_coord_untrusted") if is_explicit else ([], None)
         sst = os.lstat(sock_path)
         if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
-            return []
-        req_input: dict = {}
-        if gen is not None:
-            req_input["generation"] = gen
-        encoded = (json.dumps({"command": "fleet lead list", "input": req_input}, allow_nan=False) + "\n").encode("utf-8")
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(1.0)
-            sock.connect(str(sock_path))
-            sock.sendall(encoded)
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > 4 * 1024 * 1024:
-                    return []
-                chunks.append(chunk)
-                if b"\n" in chunk:
-                    break
-        finally:
-            sock.close()
-        raw = b"".join(chunks)
-        line = raw.split(b"\n", 1)[0]
-        if not raw.endswith(b"\n") or not line:
-            return []
+            return (None, "fleet_coord_untrusted") if is_explicit else ([], None)
+    except FileNotFoundError:
+        return (None, "fleet_coord_unavailable") if is_explicit else ([], None)
+    except OSError:
+        return (None, "fleet_coord_untrusted") if is_explicit else ([], None)
+
+    req_input: dict = {}
+    if gen is not None:
+        req_input["generation"] = gen
+    encoded = (json.dumps({"command": "fleet lead list", "input": req_input}, allow_nan=False) + "\n").encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connected = False
+    try:
+        sock.settimeout(1.0)
+        sock.connect(str(sock_path))
+        connected = True
+        sock.sendall(encoded)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 4 * 1024 * 1024:
+                return None, "fleet_coord_response_too_large"
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+    except (FileNotFoundError, ConnectionRefusedError):
+        return (None, "fleet_coord_unavailable") if (is_explicit or connected) else ([], None)
+    except TimeoutError:
+        return None, "fleet_coord_timeout"
+    except OSError:
+        return (None, "fleet_coord_error") if (is_explicit or connected) else ([], None)
+    finally:
+        sock.close()
+    raw = b"".join(chunks)
+    line = raw.split(b"\n", 1)[0]
+    if not raw.endswith(b"\n") or not line:
+        return None, "fleet_coord_bad_response"
+    try:
         data = json.loads(line.decode("utf-8"))
-        if not isinstance(data, dict) or not data.get("ok"):
-            return []
-        res = data.get("result")
-        if not isinstance(res, dict) or not isinstance(res.get("leads"), list):
-            return []
-        out: list[dict] = []
-        for item in res["leads"]:
-            if not isinstance(item, dict):
-                continue
-            rec = item.get("record") if isinstance(item.get("record"), dict) else item
-            if isinstance(rec, dict):
-                out.append(rec)
-        return out
-    except Exception:  # noqa: BLE001 - absent/unprovisioned fleet leads store never breaks local sends
-        return []
+    except (UnicodeDecodeError, ValueError):
+        return None, "fleet_coord_bad_response"
+    if not isinstance(data, dict) or "ok" not in data:
+        return None, "fleet_coord_bad_response"
+    if not data.get("ok"):
+        code = str((data.get("error") or {}).get("code") or "UNKNOWN")
+        if code in ("UNKNOWN_COMMAND", "FLEET_NOT_PROVISIONED", "UNSUPPORTED"):
+            return [], None
+        return None, f"fleet_coord_error:{code}"
+    res = data.get("result")
+    if not isinstance(res, dict) or not isinstance(res.get("leads"), list):
+        return None, "fleet_coord_bad_response"
+    if res.get("provisioned") is False:
+        return [], None
+    out: list[dict] = []
+    for item in res["leads"]:
+        if not isinstance(item, dict):
+            continue
+        rec = item.get("record") if isinstance(item.get("record"), dict) else item
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out, None
+
+
+def _match_fleet_lead_prefix(prefix: str, leads: list[dict]) -> str | None:
+    """If non-UUID `prefix` (len >= 6) uniquely matches a fleet lead owner/predecessor UUID, return that UUID."""
+    if not isinstance(prefix, str) or len(prefix) < 6 or not leads:
+        return None
+    low = prefix.lower()
+    matches: set[str] = set()
+    for rec in leads:
+        if not isinstance(rec, dict):
+            continue
+        for key in ("owner", "predecessor"):
+            obj = rec.get(key)
+            aid = obj.get("agent_id") if isinstance(obj, dict) else None
+            if isinstance(aid, str) and succ.UUID_RE.fullmatch(aid) and aid.lower().startswith(low):
+                matches.add(aid)
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def _check_fleet_lead_fence(
@@ -553,7 +596,12 @@ def _check_fleet_lead_fence(
     - Redirect (`REDIRECT` with `target_server_id`) sends to a predecessor whose lead moved to a successor."""
     if not isinstance(target, str) or not succ.UUID_RE.fullmatch(target):
         return None
-    leads = _read_fleet_leads(env, home=home) if fleet_leads is None else fleet_leads
+    if fleet_leads is None:
+        leads, leads_err = _read_fleet_leads(env, home=home)
+        if leads_err is not None:
+            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+    else:
+        leads = fleet_leads
     if not leads:
         return None
     for rec in leads:
@@ -753,7 +801,12 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     eff_home = Path(kw["home"]) if kw.get("home") is not None else None
     fleet_leads = kw.pop("fleet_leads", None)
     cli_paseo = kw.pop("cli_paseo", None)
-    leads = _read_fleet_leads(env, home=eff_home) if fleet_leads is None else fleet_leads
+    if fleet_leads is None:
+        leads, leads_err = _read_fleet_leads(env, home=eff_home)
+        if leads_err is not None:
+            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+    else:
+        leads = fleet_leads
     lead_dec = _check_fleet_lead_fence(target, env=env, home=eff_home, fleet_leads=leads)
     if lead_dec is not None:
         return _verify_fleet_redirect(lead_dec, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
@@ -825,13 +878,25 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             cli_paseo=cli_paseo,
         )
     inspect_fn = _cached(paseo_inspect(paseo, env=env))
-    if leads and not target.startswith("-") and not succ.UUID_RE.fullmatch(target):
+    resolved_ident: str | None = target if succ.UUID_RE.fullmatch(target) else None
+    if leads and not target.startswith("-") and resolved_ident is None:
+        prefix_hit = _match_fleet_lead_prefix(target, leads)
+        if prefix_hit is not None:
+            pref_fence = _check_fleet_lead_fence(prefix_hit, env=env, home=eff_home, fleet_leads=leads)
+            if pref_fence is not None:
+                return _verify_fleet_redirect(pref_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
         try:
             rec = _record(inspect_fn, target)
-        except Exception:  # noqa: BLE001 - Paseo outage falls through to decide() fail-open semantics
-            rec = None
+        except Exception as exc:  # noqa: BLE001 - fail closed on non-UUID target when active fleet leads exist
+            return Decision(
+                REFUSE,
+                target,
+                f"cannot resolve non-UUID target {target!r} against active fleet lead authority ({type(exc).__name__}); "
+                "pass full UUID or retry",
+            )
         if rec is not None and isinstance(rec.get("Id"), str):
-            ident_fence = _check_fleet_lead_fence(rec["Id"], env=env, home=eff_home, fleet_leads=leads)
+            resolved_ident = rec["Id"]
+            ident_fence = _check_fleet_lead_fence(resolved_ident, env=env, home=eff_home, fleet_leads=leads)
             if ident_fence is not None:
                 return _verify_fleet_redirect(ident_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     if "find_candidates" not in kw:
@@ -850,6 +915,18 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
         after_fence = _check_fleet_lead_fence(d.target, env=env, home=eff_home, fleet_leads=leads)
         if after_fence is not None:
             return _verify_fleet_redirect(after_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
+    if leads and d.action == REFUSE and resolved_ident is not None:
+        # Resolve chained local A -> B (archived locally after cross-host retirement) -> C (live on remote fleet host).
+        try:
+            sdir = Path(kw["state_dir"]) if kw.get("state_dir") is not None else succ.default_state_dir(env)
+            phome = Path(kw["home"]) if kw.get("home") is not None else succ.default_home(env)
+            local_end = succ.effective_lead(resolved_ident, sdir, phome)
+        except Exception:  # noqa: BLE001
+            local_end = resolved_ident
+        if local_end != resolved_ident and succ.UUID_RE.fullmatch(local_end):
+            end_fence = _check_fleet_lead_fence(local_end, env=env, home=eff_home, fleet_leads=leads)
+            if end_fence is not None:
+                return _verify_fleet_redirect(end_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
     if d.replaced_by:
         log_override(d, log_path, source)
     if d.resumed:

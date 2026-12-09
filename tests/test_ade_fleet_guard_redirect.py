@@ -76,9 +76,10 @@ def _load_guard_helper():
 class FakeLeadCoordServer:
     """Minimal AF_UNIX NDJSON server answering `fleet lead list` for end-to-end shim tests."""
 
-    def __init__(self, sock_path: Path, leads: list[dict]):
+    def __init__(self, sock_path: Path, leads: list[dict], *, response_override: dict | None = None):
         self.sock_path = sock_path
         self.leads = leads
+        self.response_override = response_override
         self.calls: list[dict] = []
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -112,7 +113,9 @@ class FakeLeadCoordServer:
                     continue
                 req = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
                 self.calls.append(req)
-                if req.get("command") == "fleet lead list":
+                if self.response_override is not None:
+                    resp = self.response_override
+                elif req.get("command") == "fleet lead list":
                     resp = {"ok": True, "result": {"leads": [{"record": r} for r in self.leads]}}
                 else:
                     resp = {"ok": False, "error": {"code": "UNKNOWN_COMMAND"}}
@@ -144,9 +147,9 @@ def lead_sock():
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="ade-p2d-") as sock_dir:
         base = Path(sock_dir)
 
-        def start(leads: list[dict]) -> Path:
+        def start(leads: list[dict], *, response_override: dict | None = None) -> Path:
             sock_path = base / f"c{len(servers)}.sock"
-            srv = FakeLeadCoordServer(sock_path, leads)
+            srv = FakeLeadCoordServer(sock_path, leads, response_override=response_override)
             servers.append(srv)
             return sock_path
 
@@ -472,3 +475,108 @@ def test_cross_host_redirect_refuses_control_self_redirect_and_invalid_server_id
     rsw.live(**{A: False})
     p_dis = rsw.run("send", A, "local pass", env={**env, "ADE_FLEET_DISABLE_LEADS": "1"})
     assert p_dis.returncode == 0 and rsw.sends() == [["send", A, "local pass"]]
+
+
+def test_coderabbit_hardening_unavailable_authority_archived_intermediate_prefix_and_callers(rsw, lead_sock, monkeypatch):
+    """Regression coverage for CodeRabbit Major findings on PR #1437."""
+    # 1. Unavailable fleet authority (BROKER_UNAVAILABLE) fails closed (exit 4); `provisioned: false` is no-op.
+    rsw.live(**{A: False})
+    sock_err = lead_sock([], response_override={"ok": False, "error": {"code": "BROKER_UNAVAILABLE"}})
+    p_err = rsw.run("send", A, "during blip", env={"ADE_FLEET_COORD_SOCK": str(sock_err)})
+    assert p_err.returncode == guard.EXIT_REFUSED
+    assert "fleet lead authority unavailable" in p_err.stderr
+    assert rsw.sends() == []
+
+    sock_unprov = lead_sock([], response_override={"ok": True, "result": {"provisioned": False, "leads": []}})
+    p_unprov = rsw.run("send", A, "unprovisioned ok", env={"ADE_FLEET_COORD_SOCK": str(sock_unprov)})
+    assert p_unprov.returncode == 0 and rsw.sends() == [["send", A, "unprovisioned ok"]]
+
+    # 2. Chained local A -> B (ARCHIVED locally!) -> fleet B -> C (live on srv_VPS) resolves to C on srv_VPS!
+    write_link(rsw.state, rsw.home, A, B)
+    rsw.live(**{A: True, B: True, C: False})
+    sock_chain = lead_sock(
+        [
+            {
+                "repo": "djbclark-ade",
+                "epoch": 12,
+                "state": "active",
+                "owner": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": C},
+                "candidate": None,
+                "predecessor": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": B},
+            }
+        ]
+    )
+    rsw.log.unlink(missing_ok=True)
+    p_chain = rsw.run(
+        "send",
+        A,
+        "through archived B",
+        env={"ADE_FLEET_COORD_SOCK": str(sock_chain), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"},
+    )
+    assert p_chain.returncode == 0
+    assert rsw.sends() == [["--host", "srv_VPS", "send", C, "through archived B"]]
+
+    # And if final successor C is ALSO archived, still refuses fail-closed!
+    rsw.live(**{A: True, B: True, C: True})
+    rsw.log.unlink(missing_ok=True)
+    p_chain_dead = rsw.run(
+        "send",
+        A,
+        "dead final C",
+        env={"ADE_FLEET_COORD_SOCK": str(sock_chain), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC"},
+    )
+    assert p_chain_dead.returncode == guard.EXIT_REFUSED and rsw.sends() == []
+
+    # 3. Non-UUID target fails closed when local inspect fails while active fleet leads exist.
+    rsw.live(**{A: False})
+    sock_xfer = lead_sock(
+        [
+            {
+                "repo": "djbclark-ade",
+                "epoch": 13,
+                "state": "transferring",
+                "owner": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": A},
+                "candidate": {"host": "vps-hub", "server_id": "srv_VPS", "attempt_id": "att-13"},
+                "predecessor": None,
+            }
+        ]
+    )
+    d_bad_prefix = guard.guard(
+        "lead-alias",
+        paseo="/nonexistent/paseo",
+        env={**rsw.env, "ADE_FLEET_COORD_SOCK": str(sock_xfer)},
+    )
+    assert d_bad_prefix.action == guard.REFUSE and "non-UUID" in d_bad_prefix.reason
+
+    # 4. `completion-notice.guard_target` and `fable-wait.guarded_lead` preserve `.remote_host` + 2-tuple equality.
+    rsw.live(**{A: True, B: False})
+    sock_caller = lead_sock(
+        [
+            {
+                "repo": "djbclark-ade",
+                "epoch": 14,
+                "state": "active",
+                "owner": {"host": "vps-hub", "server_id": "srv_VPS", "agent_id": B},
+                "candidate": None,
+                "predecessor": {"host": "bigmac", "server_id": "srv_BIGMAC", "agent_id": A},
+            }
+        ]
+    )
+    for k in ("ADE_SELF_SESSION_STATE", "PASEO_HOME", "PATH", "FAKE_LOG", "FAKE_AGENTS", "ADE_SEND_GUARD_LOG"):
+        monkeypatch.setenv(k, rsw.env[k])
+    monkeypatch.setenv("ADE_FLEET_COORD_SOCK", str(sock_caller))
+    monkeypatch.setenv("ADE_LOCAL_SERVER_ID", "srv_BIGMAC")
+
+    cn_loader = importlib.machinery.SourceFileLoader("completion_notice_p2d", str(ROOT / "bin" / "completion-notice"))
+    cn_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(cn_loader.name, cn_loader))
+    cn_loader.exec_module(cn_mod)
+    cn_res = cn_mod.guard_target(A, str(rsw.bindir / "paseo"))
+    assert cn_res == (B, None)
+    assert getattr(cn_res, "remote_host", None) == "srv_VPS"
+
+    fw_loader = importlib.machinery.SourceFileLoader("fable_wait_p2d", str(ROOT / "bin" / "fable-wait"))
+    fw_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(fw_loader.name, fw_loader))
+    fw_loader.exec_module(fw_mod)
+    fw_res = fw_mod.guarded_lead(A, [str(rsw.bindir / "paseo")])
+    assert fw_res == (B, None)
+    assert getattr(fw_res, "remote_host", None) == "srv_VPS"
