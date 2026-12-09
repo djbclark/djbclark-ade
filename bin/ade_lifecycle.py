@@ -474,55 +474,50 @@ def evaluate_handoff_route(
             argv.extend(("--role", role))
         for pool in excluded:
             argv.extend(("--exclude", pool))
-        try:
-            res = run_fn(argv, env=run_env, capture_output=True, text=True, timeout=60)
-            if res.returncode != 0:
-                return None
-            return json.loads(res.stdout)
-        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
-            return None
+        res = run_fn(argv, env=run_env, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise OSError("router plan failed")
+        return json.loads(res.stdout)
 
     evaluated: list[dict[str, Any]] = []
-    stale_seen = False
-
     for kind in kinds:
         excluded = set(base_excluded)
         for _ in range(MAX_ROUTE_CANDIDATE_ATTEMPTS):
-            data = _call_planner(kind, sorted(excluded))
-            if not isinstance(data, dict):
+            refusal = None
+            try:
+                data = _call_planner(kind, sorted(excluded))
+            except (OSError, subprocess.TimeoutExpired):
+                refusal = "router-unavailable"
+            except (ValueError, TypeError):
+                refusal = "router-invalid-plan"
+            else:
+                if not isinstance(data, dict) or type(data.get("stale")) is not bool:
+                    refusal = "router-invalid-plan"
+                elif data["stale"]:
+                    refusal = "quota-snapshot-stale"
+                else:
+                    slices = data.get("slices")
+                    if not isinstance(slices, list) or len(slices) != 1 or not isinstance(slices[0], dict):
+                        refusal = "router-invalid-plan"
+            if refusal:
                 evaluated.append({
                     "kind": kind,
                     "service": None,
                     "accepted": False,
-                    "reject_reason": "router-unavailable",
-                })
-                break
-            if data.get("stale") is not False:
-                stale_seen = True
-                evaluated.append({
-                    "kind": kind,
-                    "service": None,
-                    "accepted": False,
-                    "reject_reason": "quota-snapshot-stale",
-                })
-                break
-            slices = data.get("slices")
-            if not isinstance(slices, list) or len(slices) != 1 or not isinstance(slices[0], dict):
-                evaluated.append({
-                    "kind": kind,
-                    "service": None,
-                    "accepted": False,
-                    "reject_reason": "router-invalid-plan",
+                    "reject_reason": refusal,
                 })
                 break
             row = slices[0]
             svc_name = row.get("service")
             if not isinstance(svc_name, str) or not svc_name or not _SAFE_POOL_RE.fullmatch(svc_name):
+                unrouted = all(key in row and row[key] is None for key in ("service", "agent", "model", "dispatch"))
+                why = row.get("why")
                 evaluated.append({
                     "kind": kind,
                     "service": None,
                     "accepted": False,
-                    "reject_reason": str(row.get("why") or "no-eligible-pool"),
+                    "reject_reason": "no-eligible-pool" if unrouted else "router-invalid-plan",
+                    "detail": " ".join(why.split())[:240] if unrouted and isinstance(why, str) else None,
                     "barred": row.get("barred") if isinstance(row.get("barred"), list) else [],
                 })
                 break
@@ -670,7 +665,9 @@ def evaluate_handoff_route(
                 ),
             }
 
-    reason = "quota-snapshot-stale" if stale_seen else "no-eligible-successor-route"
+    refusals = {candidate["reject_reason"] for candidate in evaluated}
+    reason = next((reason for reason in ("quota-snapshot-stale", "router-invalid-plan", "router-unavailable")
+                   if reason in refusals), "no-eligible-successor-route")
     return {
         "work_profile": work_profile,
         "eligible": False,

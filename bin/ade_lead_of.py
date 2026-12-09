@@ -1391,10 +1391,22 @@ def plan_lead_launch(
             raise EnsureError(f"router plan failed (rc {proc.returncode}); no lead opened")
         data = json.loads(proc.stdout)
         slices = data["slices"]
-        if data.get("stale") is not False or len(slices) != 1:
-            raise EnsureError("router evidence is stale or ambiguous; no lead opened")
+        stale = data["stale"]
+        if type(stale) is not bool or not isinstance(slices, list):
+            raise ValueError("invalid router plan")
+        if stale:
+            raise EnsureError("router evidence is stale; no lead opened")
+        if len(slices) != 1 or not isinstance(slices[0], dict):
+            raise ValueError("expected one router slice")
         row = slices[0]
         dispatch = row["dispatch"]
+        if dispatch is None and all(row[key] is None for key in ("agent", "model", "service")):
+            why = row.get("why")
+            detail = " ".join(why.split())[:240] if isinstance(why, str) else ""
+            suffix = f" ({detail})" if detail else ""
+            raise EnsureError(f"no eligible lead route{suffix}; no lead opened")
+        if not isinstance(dispatch, str) or not dispatch.strip():
+            raise ValueError("invalid router dispatch")
         warnings = [w for w in (row.get("dispatch_warnings") or [])
                     if not (isinstance(w, str) and w.startswith("lead ") and "is not the caller's own id" in w)]
         if warnings:
@@ -1405,8 +1417,10 @@ def plan_lead_launch(
         flags = words[words.index("--") + 1:]
     except EnsureError:
         raise
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, IndexError) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise EnsureError(f"router evidence unavailable ({type(exc).__name__}); no lead opened") from None
+    except (ValueError, KeyError, TypeError) as exc:
+        raise EnsureError(f"router evidence malformed ({type(exc).__name__}); no lead opened") from None
     if not flags or not all(isinstance(f, str) for f in flags):
         raise EnsureError("router returned no launch flags; no lead opened")
     return [f for f in flags if f != "--json"]

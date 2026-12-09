@@ -285,8 +285,13 @@ def test_plan_uses_the_router_flags_verbatim():
 
 
 @pytest.mark.parametrize("payload, rc, msg", [
-    ('{"stale": true, "slices": []}', 0, "stale"),
-    ("not json", 0, "unavailable"),
+    ('{"stale": true, "slices": []}', 0, "evidence is stale"),
+    (_plan_json(None, service=None, agent=None, model=None, why="all judgment pools below floor"), 0,
+     "no eligible lead route.*all judgment pools below floor"),
+    (_plan_json(None, service="claude"), 0, "evidence malformed"),
+    ('{"stale": false, "slices": [{"dispatch": null}]}', 0, "evidence malformed"),
+    ('{"stale": false, "slices": []}', 0, "evidence malformed"),
+    ("not json", 0, "evidence malformed"),
     ("", 1, "router plan failed"),
     (_plan_json("cursor-cloud launch --repo <url>"), 0, "no `paseo run` flags"),
     (_plan_json(GOOD_DISPATCH, dispatch_warnings=["model family claude-opus did not resolve"]), 0, "dispatch warnings"),
