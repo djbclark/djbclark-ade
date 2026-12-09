@@ -39,8 +39,9 @@ DEFAULT_FUTURE_SKEW_S = 10.0
 DEFAULT_MAX_RANK_TRADEOFF = 2
 RANK_BOUNDED_KINDS = frozenset({"judgment", "code", "research", "ui-automation"})
 HEAVY_CAPS = frozenset({"xcode", "swift", "browser", "tart", "apple-container"})
-BACKGROUND_LINUX_KINDS = frozenset({"bulk", "mechanical", "research", "code"})
+BACKGROUND_LINUX_KINDS = frozenset({"bulk", "mechanical", "research", "code", "lead"})
 ABS_MEM_SATURATION_MB = 16384.0
+WARM_REPO_BONUS = 0.20
 
 
 @dataclass
@@ -338,10 +339,21 @@ def _capacity_score(
     free_ratio = max(0.0, (max_a - used_a) / max_a)
 
     lpc = _safe_float(beacon.get("load1_per_core"), 0.0) or 0.0
-    load_headroom = max(0.0, min(1.0, (5.0 - lpc) / 5.0))
-
-    mem_avail = _safe_float(beacon.get("mem_avail_mb"), 0.0) or 0.0
     cap_gb = _safe_float(host_cfg.get("memory_cap_gb"), 16.0) or 16.0
+    host_os = str(host_cfg.get("os") or beacon.get("os") or "").lower()
+    is_interactive = bool(beacon.get("interactive") is True or beacon.get("profile") == "interactive")
+    load_limit = _safe_float(beacon.get("admit_per_core"))
+    if load_limit is None or load_limit <= 0:
+        if is_interactive:
+            load_limit = 2.5
+        elif host_os == "macos" and cap_gb >= 32.0:
+            load_limit = 6.0
+        else:
+            load_limit = 5.0
+    load_headroom = max(0.0, min(1.0, (load_limit - lpc) / load_limit))
+
+    raw_mem_avail = _safe_float(beacon.get("mem_avail_mb"))
+    mem_avail = raw_mem_avail if raw_mem_avail is not None else 0.0
     mem_total = max(1024.0, _safe_float(beacon.get("mem_total_mb"), cap_gb * 1024.0) or (cap_gb * 1024.0))
 
     slice_max = _safe_float(beacon.get("slice_mem_max_mb"))
@@ -352,7 +364,7 @@ def _capacity_score(
         eff_total = max(1024.0, min(mem_total, slice_max))
         if slice_used is not None and slice_used >= 0:
             slice_avail = max(0.0, slice_max - slice_used)
-            eff_avail = min(eff_avail, slice_avail) if eff_avail > 0 else slice_avail
+            eff_avail = min(eff_avail, slice_avail) if raw_mem_avail is not None else slice_avail
 
     mem_ratio = max(0.0, min(1.0, eff_avail / eff_total))
     mem_abs = max(0.0, min(1.0, eff_avail / ABS_MEM_SATURATION_MB))
@@ -375,7 +387,6 @@ def _capacity_score(
 
     affinity_bonus = 0.0
     req_cap_set = {c.strip().lower() for c in (required_caps or []) if isinstance(c, str) and c.strip()}
-    host_os = str(host_cfg.get("os") or beacon.get("os") or "").lower()
     if req_cap_set & HEAVY_CAPS and cap_gb >= 32.0:
         affinity_bonus = 0.25
     elif (
@@ -390,11 +401,11 @@ def _capacity_score(
         free_ratio * 2.0
         + load_headroom * 1.0
         + mem_headroom * 1.0
-        + (0.5 if warm_repo else 0.0)
+        + (WARM_REPO_BONUS if warm_repo else 0.0)
         + affinity_bonus
         - pressure_penalty
     )
-    return round(max(0.0, score), 4)
+    return round(score, 4)
 
 
 _CLAUDE_CLI_ALIASES = frozenset({"opus", "sonnet", "haiku", "fable"})

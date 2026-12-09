@@ -728,6 +728,31 @@ def test_route_agent_plan_resolves_canonical_repo_from_worktree_for_warm_repo_lo
     assert sl["target_host"] == "mac"
 
 
+def test_capacity_score_oom_zero_not_masked_interactive_load_limit_and_no_zero_clamp() -> None:
+    # 1. Host mem_avail_mb == 0 (OOM) must NOT be replaced by slice_avail!
+    vps_cfg = {"name": "vps-hub", "os": "linux", "memory_cap_gb": 24, "max_agents_headless": 12}
+    vps_oom = {
+        "max_agents": 12,
+        "running_agents": 12,
+        "load1_per_core": 5.0,
+        "mem_avail_mb": 0.0,
+        "mem_total_mb": 24576.0,
+        "slice_mem_max_mb": 18432.0,
+        "slice_non_reclaimable_mb": 2000.0,
+        "slice_psi_full_avg10": 50.0,
+    }
+    # Zero free ratio, zero load headroom, zero mem headroom (0.0 not masked), -0.50 PSI + 0.15 affinity -> negative!
+    s_oom = afr._capacity_score(vps_oom, vps_cfg, kind="lead")
+    assert s_oom < 0.0
+
+    # 2. Interactive Mac at 2.4/core (96% of its 2.5 limit) has much less load headroom than headless at 2.4/core (6.0 limit).
+    bigmac_cfg = {"name": "bigmac", "os": "macos", "memory_cap_gb": 64, "max_agents_headless": 16}
+    b_inter = {"interactive": True, "profile": "interactive", "max_agents": 6, "running_agents": 3, "load1_per_core": 2.4, "mem_avail_mb": 16384, "mem_total_mb": 65536}
+    b_head = {"interactive": False, "profile": "headless", "max_agents": 6, "running_agents": 3, "load1_per_core": 2.4, "mem_avail_mb": 16384, "mem_total_mb": 65536}
+    assert afr._capacity_score(b_head, bigmac_cfg) > afr._capacity_score(b_inter, bigmac_cfg) + 0.4
+
+
+
 
 
 

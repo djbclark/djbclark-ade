@@ -903,13 +903,13 @@ def scan_warm_repos(
     repo_roots: list[str] | tuple[str, ...],
     *,
     home: Path | None = None,
-    limit: int = 64,
+    limit: int = 256,
 ) -> list[str]:
-    """Return sorted git repo basenames present directly under configured repo_roots (excludes *-wt)."""
+    """Return sorted git repo basenames under configured repo_roots (excludes *-wt; mtime-prioritized if > limit)."""
     if not repo_roots or limit <= 0:
         return []
     base_home = Path.home() if home is None else Path(home)
-    found: set[str] = set()
+    found: dict[str, float] = {}
     for raw_root in repo_roots:
         if not isinstance(raw_root, str) or not raw_root.strip():
             continue
@@ -933,12 +933,18 @@ def scan_warm_repos(
                             continue
                         git_marker = Path(entry.path) / ".git"
                         if git_marker.exists():
-                            found.add(name)
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                            prev = found.get(name)
+                            if prev is None or mtime > prev:
+                                found[name] = mtime
                     except OSError:
                         continue
         except OSError:
             continue
-    return sorted(found)[:limit]
+    if len(found) <= limit:
+        return sorted(found)
+    top = sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return sorted(k for k, _ in top)
 
 
 def build_beacon(
