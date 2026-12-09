@@ -1642,6 +1642,8 @@ def _select_fleet_lead_host(
     env: Mapping[str, str],
     home: Path,
     fleet_host_selector: Callable[..., tuple[str, str]] | None = None,
+    provider_hint: str | None = None,
+    model_hint: str | None = None,
 ) -> tuple[str, str, bool]:
     """Select `(target_host, target_server_id, is_remote)` honoring `.ade/fleet.toml` `lead_host = 'local'`."""
     local_sid = _local_server_id_for_lead(env, home)
@@ -1676,19 +1678,48 @@ def _select_fleet_lead_host(
 
     try:
         frouter = _load_sibling("ade_fleet_router")
-        fcfg = _load_sibling("ade_fleet_config")
-        cfg = fcfg.load_fleet_config()
-        if cfg.enabled:
-            sel = frouter.select_host_for_slice(
-                kind="lead",
-                repo_name=repo,
-                cfg=cfg,
+        snap = frouter.load_fleet_snapshot()
+        if snap.get("settings", {}).get("enabled"):
+            if provider_hint:
+                cands = [
+                    {
+                        "service": provider_hint,
+                        "provider": provider_hint,
+                        "model": model_hint or "",
+                        "rank": 1,
+                    }
+                ]
+            else:
+                cands = [
+                    {"service": "claude", "provider": "claude", "model": "", "rank": 1},
+                    {"service": "codex", "provider": "codex", "model": "", "rank": 2},
+                    {"service": "antigravity", "provider": "antigravity", "model": "", "rank": 3},
+                ]
+            caller = local_host if local_host != "local" else None
+            online_ids = frouter.read_online_server_ids()
+            repo_cfg = frouter.load_repo_constraints(Path(cwd))
+            req_os = repo_cfg.get("worker_os") if isinstance(repo_cfg.get("worker_os"), str) else None
+            req_caps = (
+                [str(x) for x in repo_cfg["required_capabilities"]]
+                if isinstance(repo_cfg.get("required_capabilities"), list)
+                else None
             )
-            chosen_name = getattr(sel, "host", None) if sel is not None else None
-            if isinstance(chosen_name, str) and chosen_name:
-                hcfg = cfg.host_by_name(chosen_name)
-                if hcfg and hcfg.server_id:
-                    return chosen_name, hcfg.server_id, (hcfg.server_id != local_sid and chosen_name != local_host)
+            hp = frouter.select_host_for_slice(
+                kind="lead",
+                ranked_candidates=cands,
+                snapshot=snap,
+                caller_host=caller,
+                requested_host="auto",
+                requested_os=req_os,
+                required_caps=req_caps,
+                online_server_ids=online_ids,
+                repo_name=repo,
+            )
+            chosen_name = getattr(hp, "target_host", None)
+            chosen_srv = getattr(hp, "target_server_id", None)
+            if isinstance(chosen_name, str) and chosen_name and isinstance(chosen_srv, str) and chosen_srv:
+                is_rem = bool(getattr(hp, "is_remote", False) and chosen_srv != local_sid and chosen_name != local_host)
+                return chosen_name, chosen_srv, is_rem
     except Exception:  # noqa: BLE001
         pass
     return local_host, local_sid, False
@@ -1701,21 +1732,35 @@ def _probe_fleet_lead_client(
     env: Mapping[str, str],
     home: Path,
 ) -> tuple[Any, tuple[int, dict[str, Any] | None, str | None] | None]:
-    """Return `(client, initial_get_tuple)` if `ADE_FLEET_LEADS_V1` is active/provisioned, else `(None, None)`."""
+    """Return `(client, initial_get_tuple)` when `ADE_FLEET_LEADS_V1` is active/provisioned or configured-but-unreachable.
+
+    Confirmed non-provisioning (`fleet_leads_not_provisioned`, `UNKNOWN_COMMAND`, `FLEET_NOT_PROVISIONED`) or an
+    unconfigured local host returns `(None, None)` so legacy single-host flows keep working; transport/socket
+    failures on a configured coordination host fail closed by returning `(client, (0, None, err))`.
+    """
     if explicit_client is not None:
         return explicit_client, explicit_client.get_lead(clean)
     if (env.get("ADE_FLEET_DISABLE_LEADS") or "").strip() == "1":
         return None, None
+    eff_home = Path(env["HOME"]).expanduser() if env.get("HOME") else Path.home()
+    explicit_sock = (env.get("ADE_FLEET_COORD_SOCK") or "").strip()
+    explicit_cfg = (env.get("ADE_COORD_CONFIG") or "").strip()
+    marker = Path(env.get("ADE_COORD_ENROLLMENT_MARKER") or str(eff_home / ".local/state/ade-coord/enrollment.json"))
+    default_sock = eff_home / ".local/state/ade-coord/coord.sock"
+    configured = bool(explicit_sock or explicit_cfg or marker.is_file() or default_sock.exists())
+    if not configured:
+        return None, None
     try:
         fleads = _load_sibling("ade_fleet_leads")
-        client = fleads.CoordFleetLeadClient(environ=dict(env), home=home, timeout_s=2.0)
+        client = fleads.CoordFleetLeadClient(environ=dict(env), home=eff_home, timeout_s=2.0)
         seq, rec, err = client.get_lead(clean)
-    except Exception:  # noqa: BLE001
-        return None, None
-    if err in ("fleet_leads_not_provisioned", "coord_unavailable", "coord_socket_untrusted"):
+    except Exception as exc:  # noqa: BLE001
+        return object(), (0, None, f"fleet_authority_error:{type(exc).__name__}")
+    if err == "fleet_leads_not_provisioned":
         return None, None
     if isinstance(err, str) and err.startswith(("coord_error:UNKNOWN_COMMAND", "coord_error:FLEET_NOT_PROVISIONED", "coord_error:UNSUPPORTED")):
         return None, None
+    # Transport/socket outage on a configured coordination host MUST fail closed (never bypass fleet CAS).
     return client, (seq, rec, err)
 
 
@@ -1891,6 +1936,10 @@ def ensure_repo_lead(
         hint = dead_id if (dead_id and UUID_RE.fullmatch(dead_id)) else (e.get("PASEO_AGENT_ID") or NIL_UUID)
         fclient, fprobe = _probe_fleet_lead_client(clean, explicit_client=fleet_lead_client, env=e, home=phome)
         if fclient is not None:
+            if fprobe is not None and fprobe[2] is not None:
+                raise EnsureError(
+                    f"fleet lead authority unavailable for {clean} ({fprobe[2]}); refusing to bypass fleet CAS"
+                )
             fleads = _load_sibling("ade_fleet_leads")
             local_sid = _local_server_id_for_lead(e, phome)
             inspect_owner = (
