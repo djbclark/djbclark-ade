@@ -29,7 +29,7 @@ SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 
 
 def _local_server_id(env=None) -> str | None:
-    """Read local Paseo serverId from `ADE_LOCAL_SERVER_ID` or `~/.paseo/server-id` (or fleet config)."""
+    """Read local Paseo serverId from `ADE_LOCAL_SERVER_ID` or `~/.paseo/server-id`."""
     env_map = os.environ if env is None else env
     explicit = (env_map.get("ADE_LOCAL_SERVER_ID") or "").strip()
     if explicit and SERVER_ID_RE.fullmatch(explicit):
@@ -42,16 +42,6 @@ def _local_server_id(env=None) -> str | None:
         if sid and SERVER_ID_RE.fullmatch(sid):
             return sid
     except OSError:
-        pass
-    try:
-        import ade_fleet_config as _fc  # noqa: PLC0415
-
-        cfg = _fc.load_fleet_config()
-        lname = cfg.detect_local_host()
-        hcfg = cfg.host_by_name(lname) if lname else None
-        if hcfg and hcfg.server_id and SERVER_ID_RE.fullmatch(hcfg.server_id):
-            return hcfg.server_id
-    except Exception:  # noqa: BLE001
         pass
     return None
 

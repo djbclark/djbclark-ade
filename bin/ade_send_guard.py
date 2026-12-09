@@ -35,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -443,23 +444,90 @@ def _dead_lead_note(target: str, paseo: str, env, kw: dict) -> str:
         return ""
 
 
-def _read_fleet_leads(env=None, *, home: Path | None = None) -> list[dict]:
-    """Best-effort bounded read of `ADE_FLEET_LEADS_V1` records via `coord.sock` (no-op when coord.sock is absent)."""
-    env_map = os.environ if env is None else env
-    if env_map.get("ADE_FLEET_DISABLE_LEADS", "").strip() == "1":
-        return []
+def _resolve_coord_sock_and_gen(env_map, *, home: Path | None = None) -> tuple[Path | None, str | int | None]:
+    """Pure-stdlib `coord.sock` & generation discovery (keeps bundled send-guard closure free of non-stdlib deps)."""
     eff_home = home
     if eff_home is None and env_map.get("HOME"):
         eff_home = Path(env_map["HOME"]).expanduser()
-    try:
-        import ade_fleet_state as _fs  # noqa: PLC0415
+    base_home = eff_home or Path.home()
+    marker = Path(env_map.get("ADE_COORD_ENROLLMENT_MARKER") or str(base_home / ".local/state/ade-coord/enrollment.json"))
+    cfg_path = env_map.get("ADE_COORD_CONFIG")
+    if not cfg_path and marker.is_file():
+        try:
+            cfg_path = json.loads(marker.read_text(encoding="utf-8")).get("config")
+        except (OSError, ValueError, AttributeError):
+            cfg_path = None
+    gen: str | int | None = None
+    cfg_sock: Path | None = None
+    if cfg_path:
+        try:
+            cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+            st_dir = cfg_data.get("state_dir")
+            if isinstance(st_dir, str) and Path(st_dir).is_absolute():
+                cfg_sock = Path(st_dir) / "coord.sock"
+            raw_gen = cfg_data.get("generation")
+            if isinstance(raw_gen, str) and raw_gen.strip():
+                gen = raw_gen.strip()
+            elif isinstance(raw_gen, int) and not isinstance(raw_gen, bool):
+                gen = raw_gen
+        except (OSError, ValueError, AttributeError):
+            pass
+    explicit = (env_map.get("ADE_FLEET_COORD_SOCK") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser(), gen
+    if cfg_sock is not None:
+        return cfg_sock, gen
+    default_sock = base_home / ".local/state/ade-coord/coord.sock"
+    return (default_sock if default_sock.exists() else None), gen
 
-        sock = _fs.resolve_coord_sock(home=eff_home, environ=env_map)
-        if sock is None:
+
+def _read_fleet_leads(env=None, *, home: Path | None = None) -> list[dict]:
+    """Best-effort bounded pure-stdlib read of `ADE_FLEET_LEADS_V1` records via `coord.sock` (no-op when absent)."""
+    env_map = os.environ if env is None else env
+    if env_map.get("ADE_FLEET_DISABLE_LEADS", "").strip() == "1":
+        return []
+    try:
+        sock_path, gen = _resolve_coord_sock_and_gen(env_map, home=home)
+        if sock_path is None:
             return []
-        client = _fs.CoordFleetClient(sock_path=sock, timeout_s=1.0, home=eff_home, environ=env_map)
-        res, err = client._call("fleet lead list", {})
-        if err is not None or not isinstance(res, dict) or not isinstance(res.get("leads"), list):
+        pst = os.lstat(sock_path.parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+            return []
+        sst = os.lstat(sock_path)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+            return []
+        req_input: dict = {}
+        if gen is not None:
+            req_input["generation"] = gen
+        encoded = (json.dumps({"command": "fleet lead list", "input": req_input}, allow_nan=False) + "\n").encode("utf-8")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(1.0)
+            sock.connect(str(sock_path))
+            sock.sendall(encoded)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 4 * 1024 * 1024:
+                    return []
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+        finally:
+            sock.close()
+        raw = b"".join(chunks)
+        line = raw.split(b"\n", 1)[0]
+        if not raw.endswith(b"\n") or not line:
+            return []
+        data = json.loads(line.decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return []
+        res = data.get("result")
+        if not isinstance(res, dict) or not isinstance(res.get("leads"), list):
             return []
         out: list[dict] = []
         for item in res["leads"]:
