@@ -39,6 +39,31 @@ def _planner_from_map(mapping):
 # ------------------------------------------------------------------ 1. Core lifecycle scenarios
 
 
+@pytest.mark.parametrize(
+    ("stdout", "reason", "detail"),
+    [
+        ('{"stale": false, "slices": [{"dispatch": null, "service": null, "why": "pool unavailable"}]}',
+         "no-eligible-successor-route", "pool unavailable"),
+        ('{"stale": true, "slices": []}', "quota-snapshot-stale", None),
+        ('{"stale": "true", "slices": []}', "router-invalid-plan", None),
+        ("not JSON", "router-invalid-plan", None),
+    ],
+)
+def test_coordination_route_refusals(stdout, reason, detail):
+    result = alc.evaluate_handoff_route(
+        "coordination",
+        cwd=REPO,
+        lead_id="716ecf0f-8dc1-41a4-aa1b-51c013a58a77",
+        role="LEAD djbclark-ade",
+        runner=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=stdout),
+        quota_snapshot={"claude": {"remaining": 82.0}},
+    )
+    assert result["eligible"] is False
+    assert result["selected"] is None
+    assert result["reason"] == reason
+    assert result["candidates_evaluated"][0].get("detail") == detail
+
+
 def test_81pct_external_waits_astra_lead_auto_hands_off_to_cheaper_qualified_lead():
     """Representative case 1: ~81% context, mostly external waits on Astra high -> auto handoff
     to cheaper qualified lead (never Astra), with observable cost/route/floor telemetry."""

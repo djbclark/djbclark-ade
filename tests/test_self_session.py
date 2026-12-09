@@ -268,6 +268,47 @@ def setup(tmp_path):
     return service, native, checkpoint
 
 
+@pytest.mark.parametrize("payload, diagnostic", [
+    ('{"stale": true, "slices": []}', 'handoff router evidence is stale'),
+    (json.dumps({'stale': False, 'slices': [
+        {'agent': None, 'model': None, 'service': None, 'dispatch': None, 'why': 'pool is exhausted'}
+    ]}), 'no eligible successor route.*pool is exhausted'),
+    ('{"stale": false, "slices": [{}]}', 'handoff router evidence malformed'),
+    ('not JSON', 'handoff router evidence malformed'),
+])
+def test_route_successor_distinguishes_refusals(setup, payload, diagnostic):
+    service, _, _ = setup
+    commands = []
+
+    def router(argv, **_kwargs):
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, payload, '')
+
+    service.runner = router
+    with pytest.raises(ss.SessionError, match=diagnostic):
+        service.route_successor('judgment', set(), service.env['PASEO_AGENT_CWD'])
+    assert len(commands) == 1
+    assert commands[0][2] == 'plan'
+
+
+def test_route_successor_preserves_valid_pi_route(setup):
+    service, _, _ = setup
+    payload = {
+        'stale': False,
+        'slices': [{'agent': 'pi', 'model': 'opencode-go-t-e/deepseek-v4-pro --effort high',
+                    'service': 'pi/open-weights', 'dispatch': 'unused'}],
+    }
+
+    def router(argv, **_kwargs):
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), '')
+
+    service.runner = router
+    assert service.route_successor('judgment', set(), service.env['PASEO_AGENT_CWD']) == {
+        'service': 'pi/open-weights', 'agent': 'pi',
+        'model': 'opencode-go-t-e/deepseek-v4-pro', 'thinking': 'high',
+    }
+
+
 def start(setup):
     service, native, checkpoint = setup
     record = service.handoff(checkpoint, quiesced=True)

@@ -1927,9 +1927,14 @@ class Service:
                     mode_verifier=_verify_candidate_mode,
                 )
                 if not route_eval.get('eligible') or not isinstance(route_eval.get('selected'), dict):
+                    detail = next((candidate['detail'] for candidate in route_eval.get('candidates_evaluated', [])
+                                   if candidate.get('detail')), '')
+                    refusal = route_eval['reason']
+                    if detail:
+                        refusal = f'{refusal}: {detail}'
                     raise SessionError(
-                        f'handoff lifecycle routing found no eligible successor for profile {profile!r} '
-                        f'({route_eval.get("reason")}); keep working or pass explicit --provider PROVIDER/MODEL'
+                        f'handoff lifecycle routing refused profile {profile!r} '
+                        f'({refusal}); no successor launched'
                     )
                 sel = route_eval['selected']
                 plan = sel.pop('mode_plan')
@@ -2877,12 +2882,24 @@ class Service:
             if result.returncode != 0:
                 raise SessionError('handoff router failed; no successor launched')
             data = json.loads(result.stdout)
-            row = data['slices'][0]
-            if data.get('stale') is not False or len(data['slices']) != 1:
-                raise SessionError('handoff requires fresh unambiguous routing evidence')
-            if (row.get('agent') != 'pi' or not isinstance(row.get('model'), str)
-                    or not row['model'] or not isinstance(row.get('service'), str)
-                    or row['service'] in excluded):
+            slices = data['slices']
+            stale = data['stale']
+            if type(stale) is not bool or not isinstance(slices, list):
+                raise ValueError('invalid router plan')
+            if stale:
+                raise SessionError('handoff router evidence is stale; no successor launched')
+            if len(slices) != 1 or not isinstance(slices[0], dict):
+                raise ValueError('expected one router slice')
+            row = slices[0]
+            choice = (row['agent'], row['model'], row['service'])
+            if choice == (None, None, None) and row.get('dispatch') is None:
+                why = row.get('why')
+                detail = ' '.join(why.split())[:240] if isinstance(why, str) else ''
+                suffix = f' ({detail})' if detail else ''
+                raise SessionError(f'no eligible successor route{suffix}; no successor launched')
+            if not all(isinstance(value, str) and value.strip() for value in choice):
+                raise ValueError('invalid successor route')
+            if row['agent'] != 'pi' or row['service'] in excluded:
                 raise SessionError('router selected unsupported first-turn adapter or excluded pool; no launch')
             spec = shlex.split(row['model'])
             if not spec or len(spec) not in (1, 3) or (len(spec) == 3 and spec[1] != '--effort'):
@@ -2891,8 +2908,10 @@ class Service:
                 raise SessionError('physical Pi model namespace required')
             return {'service': row['service'], 'agent': 'pi', 'model': spec[0],
                     'thinking': thinking_ident(spec[2]) if len(spec) == 3 else None}
-        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, IndexError):
+        except (OSError, subprocess.TimeoutExpired):
             raise SessionError('handoff router evidence unavailable; no successor launched') from None
+        except (ValueError, KeyError, TypeError):
+            raise SessionError('handoff router evidence malformed; no successor launched') from None
 
     def verify_turn(self, path):
         """External verification: a successor cannot prove idle inside its own turn."""
