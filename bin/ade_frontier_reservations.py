@@ -476,12 +476,35 @@ def _unique_archive_path(canon: Path, archive_ts: str) -> Path:
     raise LedgerError(f"too many existing migrated frontier archive files for {archive_ts}")
 
 
+def _resolve_migration_origin_server_id(explicit: str | None = None) -> str:
+    """Resolve a non-empty host server_id for carried settling rows so cross-host clock-skew margin (+5 s) always applies."""
+    if explicit is not None:
+        if not _valid_optional_server_id(explicit):
+            raise ValueError("origin_server_id must be a non-empty string without ':'")
+        return explicit
+    bdir = str(Path(__file__).resolve().parent)
+    if bdir not in sys.path:
+        sys.path.insert(0, bdir)
+    try:
+        import ade_fleet_config as afc  # noqa: PLC0415
+
+        cfg = afc.load_fleet_config()
+        local_name = cfg.detect_local_host()
+        host = cfg.host_by_name(local_name) if local_name else None
+        if host and _valid_optional_server_id(host.server_id):
+            return host.server_id
+    except Exception:  # noqa: BLE001 - safe fallback identifier below
+        pass
+    return "migrated-local"
+
+
 def migrate_local_to_nats(
     path: Path | None = None,
     *,
     nats_backend: Any = None,
     dry_run: bool = False,
     allow_settling: bool = False,
+    origin_server_id: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Safely migrate a host's local frontier ledger (rows/watermarks) into shared NATS CAS state.
@@ -541,6 +564,17 @@ def migrate_local_to_nats(
                 f"refusing migration while {len(settling_rows)} settling row(s) remain ({ids}); "
                 "wait for reconciliation or re-run with --allow-settling to carry them into NATS"
             )
+        if settling_rows:
+            mig_origin = _resolve_migration_origin_server_id(origin_server_id)
+            stamped_settling: list[dict[str, Any]] = []
+            for r in settling_rows:
+                row_copy = dict(r)
+                if not row_copy.get("origin_server_id"):
+                    row_copy["origin_server_id"] = mig_origin
+                if not row_copy.get("target_server_id"):
+                    row_copy["target_server_id"] = row_copy["origin_server_id"]
+                stamped_settling.append(row_copy)
+            settling_rows = stamped_settling
 
         archive_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
         archive_path = _unique_archive_path(canon, archive_ts)

@@ -509,6 +509,12 @@ def test_migrate_local_to_nats_refuses_held_carries_settling_and_merges_watermar
 
     rows_after, wm_after = afr.read_state(path=canon, nats_backend=backend)
     assert [r["id"] for r in rows_after] == [row["id"]]
+    # Carried local settling rows must stamp origin/target server_id so cross-host +5s clock-skew margin applies!
+    carried = rows_after[0]
+    assert carried.get("origin_server_id")
+    assert carried.get("target_server_id")
+    assert afr.reconciled(carried, carried["released_at"] + 1.0) is False
+    assert afr.reconciled(carried, carried["released_at"] + afr.CLOCK_SKEW_MARGIN_S) is True
     assert wm_after == {
         "claude": 1_700_000_400.0,
         "codex": 1_700_000_500.0,
