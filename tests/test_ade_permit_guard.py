@@ -1,10 +1,13 @@
 """Tests for bin/ade_permit_guard.py, ade-paseo-guard permit enforcement, and archived_send_gate respond_to_permission."""
 from __future__ import annotations
 
+import os
 import json
 from pathlib import Path
 import subprocess
 import sys
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
@@ -12,14 +15,27 @@ sys.path.insert(0, str(ROOT / "claude" / "hooks"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import ade_permit_guard as pguard  # noqa: E402
-from test_ade_paseo_guard import SHIM, sw  # noqa: E402,F401
-from test_archived_send_guard import HOOK, world  # noqa: E402,F401
+from test_ade_paseo_client import FakeUnixPaseoDaemon  # noqa: E402
+from test_ade_paseo_guard import SHIM, sw  # noqa: E402,F401  (pytest fixture)
+from test_archived_send_guard import HOOK, world  # noqa: E402,F401  (pytest fixture required by sw)
 from test_ade_lead_succession import A, B, STRANGER  # noqa: E402
+
+
+_TEST_AGENT_ENV_KEYS = (
+    "PASEO_AGENT_ID",
+    "PASEO_WORKSPACE_ID",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+    "PI_CODING_AGENT",
+    "PASEO_HOST",
+    pguard.ALLOW_PEER_PERMIT_ENV,
+)
 
 
 def _clean_operator_env(base_env: dict[str, str]) -> dict[str, str]:
     env = dict(base_env)
-    for k in (*pguard.AGENT_SESSION_ENV_MARKERS, "PASEO_HOST", pguard.ALLOW_PEER_PERMIT_ENV):
+    for k in _TEST_AGENT_ENV_KEYS:
         env.pop(k, None)
     return env
 
@@ -264,7 +280,7 @@ def test_agent_allowed_on_owned_child_tool_approval():
             "Id": B,
             "Archived": False,
             "ParentAgentId": A,
-            "PendingPermissions": [{"id": "tool-req-99", "tool": "Bash"}],
+            "PendingPermissions": [{"id": "tool-req-99", "kind": "tool", "tool": "Bash"}],
         },
     }
     dec = pguard.check_permit_call(
@@ -276,6 +292,51 @@ def test_agent_allowed_on_owned_child_tool_approval():
     )
     assert dec.allowed is True
     assert dec.proof == f"parent:{A}"
+
+
+def test_agent_blocked_when_kind_missing_or_pending_absent_or_malformed():
+    # Stripped CLI-shape {id, tool} without `kind` must fail closed (R4 MEDIUM 1).
+    records_no_kind = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "tool-req-99", "tool": "Bash"}],
+        },
+    }
+    dec_no_kind = pguard.check_permit_call(
+        B, "tool-req-99", sender=A, inspect=_make_inspector(records_no_kind), ls_label=lambda _: [],
+    )
+    assert dec_no_kind.allowed is False
+    assert "kind='tool'" in dec_no_kind.reason
+
+    # Missing pending permission (e.g., list_pending_permissions returned []) must fail closed.
+    records_empty = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {"Id": B, "Archived": False, "ParentAgentId": A, "PendingPermissions": []},
+    }
+    dec_empty = pguard.check_permit_call(
+        B, "tool-req-99", sender=A, inspect=_make_inspector(records_empty), ls_label=lambda _: [],
+    )
+    assert dec_empty.allowed is False
+    assert "not found" in dec_empty.reason
+
+    # `_merge_raw_pending_permissions` fails closed (raises ValueError) on malformed shapes.
+    base_rec = {"Id": B, "PendingPermissions": []}
+    for bad in (
+        "not-a-list",
+        ["not-a-dict"],
+        [{"request": {"id": "r1", "kind": "tool"}}],  # missing agentId
+        [{"agentId": B, "request": "not-a-dict"}],  # non-dict request
+        [{"agentId": B, "request": {"kind": "tool"}}],  # missing id
+    ):
+        with pytest.raises(ValueError):
+            pguard._merge_raw_pending_permissions(base_rec, bad)  # type: ignore[arg-type]
+
+    # Spoofable binary-override env var was removed (R4 HIGH 1).
+    assert not hasattr(pguard, "PASEO_BIN_ENV")
+    assert not hasattr(pguard, "is_agent_environment")
 
 
 def test_agent_blocked_fail_closed_on_remote_host_or_alternate_home():
@@ -377,7 +438,8 @@ def test_shim_allows_owned_child_tool_permit_and_pops_override_env(sw, tmp_path)
 
 
 def test_default_inspect_preserves_pending_permission_kind_in_daemon_mode(monkeypatch):
-    # Exercises production daemon inspection path enriching stripped `{id, tool}` with `kind` (Codex P1 #1).
+    # Exercises production daemon inspection path enriching stripped `{id, tool}` AND omitted
+    # `PendingPermissions` with `kind` from `list_pending_permissions()` (Codex P1 #1 + R4 MEDIUM 1).
     class FakeClient:
         def __init__(self, **_kwargs):
             pass
@@ -387,17 +449,17 @@ def test_default_inspect_preserves_pending_permission_kind_in_daemon_mode(monkey
                 {
                     "agentId": B,
                     "request": {"id": "opaque-card-9", "kind": "plan", "toolName": "custom_opaque_tool"},
-                }
+                },
+                {
+                    "agentId": B,
+                    "request": {"id": "tool-ok-1", "kind": "tool", "toolName": "Bash"},
+                },
             ]
 
     records = {
         A: {"Id": A, "Archived": False, "ParentAgentId": None},
-        B: {
-            "Id": B,
-            "Archived": False,
-            "ParentAgentId": A,
-            "PendingPermissions": [{"id": "opaque-card-9", "tool": "custom_opaque_tool"}],
-        },
+        # Deliberately omit PendingPermissions on B to prove list_pending_permissions() still enriches it.
+        B: {"Id": B, "Archived": False, "ParentAgentId": A},
     }
     monkeypatch.setattr(pguard.sg.paseo_client, "transport_mode", lambda **_kw: "daemon")
     monkeypatch.setattr(pguard.sg.paseo_client, "PaseoClient", FakeClient)
@@ -414,6 +476,16 @@ def test_default_inspect_preserves_pending_permission_kind_in_daemon_mode(monkey
     )
     assert dec.allowed is False
     assert "plan" in dec.reason.lower()
+
+    dec_ok = pguard.check_permit_call(
+        B,
+        "tool-ok-1",
+        sender=A,
+        inspect=inspect_fn,
+        ls_label=ls_label_fn,
+    )
+    assert dec_ok.allowed is True
+    assert dec_ok.proof == f"parent:{A}"
 
 
 # --- Claude PreToolUse hook (archived_send_gate.py) -------------------------------------------------------------------
@@ -432,87 +504,128 @@ def _run_hook(env: dict[str, str], tool_name: str, tool_input: dict) -> dict | N
     return json.loads(proc.stdout) if proc.stdout.strip() else None
 
 
-def test_hook_denies_mcp_respond_to_permission_elicitation_and_peer(sw):  # noqa: F811
-    sw.live(**{A: {"Archived": False, "ParentAgentId": None}, B: {"Archived": False, "ParentAgentId": None}})
-    # Inject fake paseo via explicit ADE_PERMIT_GUARD_PASEO rather than reordering PATH (Codex P1 #2).
-    hook_env = {
-        **sw.env,
-        "PASEO_AGENT_ID": A,
-        "ADE_PASEO_TRANSPORT": "cli",
-        pguard.PASEO_BIN_ENV: str(sw.bindir / "paseo"),
-    }
-
-    out = _run_hook(
-        hook_env,
-        "mcp__paseo__respond_to_permission",
-        {
-            "agentId": B,
-            "requestId": "elicitation:call_195963202998480703:6",
-            "response": {"behavior": "allow", "updatedInput": {"answers": {"q1": "opt1"}}},
-        },
-    )
-    assert out is not None
-    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "elicitation" in out["hookSpecificOutput"]["permissionDecisionReason"].lower()
-
-    out_peer = _run_hook(
-        hook_env,
-        "mcp__paseo__respond_to_permission",
-        {"agentId": B, "requestId": "tool-req-9", "response": {"behavior": "allow"}},
-    )
-    assert out_peer is not None
-    assert out_peer["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "not the verified parent/lead owner" in out_peer["hookSpecificOutput"]["permissionDecisionReason"]
+def _daemon_hook_env(daemon_url: str, tmp_path: Path, sender: str = A) -> dict[str, str]:
+    """Hermetic hook env pointing `ADE_PASEO_URL` at a local AF_UNIX FakeUnixPaseoDaemon (no PATH mutation, no TCP)."""
+    env = dict(os.environ)
+    for k in (
+        "PASEO_HOST",
+        "ADE_PASEO_TRANSPORT",
+        "ADE_ALLOW_PEER_PERMIT",
+        "ADE_ALLOW_ARCHIVED_SEND",
+        "ADE_ALLOW_REPLACED_SEND",
+    ):
+        env.pop(k, None)
+    env["PASEO_AGENT_ID"] = sender
+    env["ADE_PASEO_URL"] = daemon_url
+    env["PASEO_HOME"] = str(tmp_path / "paseo-home")
+    env["ADE_SELF_SESSION_STATE"] = str(tmp_path / "state")
+    return env
 
 
-def test_hook_denies_bash_wrappers_subshells_env_and_allows_owned_child_with_redirections(sw):  # noqa: F811
-    sw.live(**{A: {"Archived": False, "ParentAgentId": None}, B: {"Archived": False, "ParentAgentId": A}})
-    hook_env = {
-        **sw.env,
-        "PASEO_AGENT_ID": A,
-        "ADE_PASEO_TRANSPORT": "cli",
-        pguard.PASEO_BIN_ENV: str(sw.bindir / "paseo"),
-    }
-
-    # All wrapper / shell-keyword / bash -c / eval / xargs / interpreter / -o / --input / inline PASEO_HOST / PASEO_HOME / unclosed-quote forms blocked.
-    blocked_cmds = [
-        f"paseo permit allow {B} elicitation:call_9:1",
-        f"paseo -o json permit allow {B} elicitation:call_9:1",
-        f"paseo -qo json permit allow {B} --all",
-        f"command paseo permit allow {B} elicitation:call_9:1",
-        f"exec paseo permit allow {B} elicitation:call_9:1",
-        f"timeout 30 paseo permit allow {B} elicitation:call_9:1",
-        f"gtimeout 30 paseo permit allow {B} elicitation:call_9:1",
-        f"nohup rtk paseo permit allow {B} elicitation:call_9:1",
-        f"if true; then paseo permit allow {B} elicitation:call_9:1; fi",
-        f'2>/dev/null paseo permit allow {B} elicitation:call_9:1',
-        f'bash -c "paseo permit allow {B} elicitation:call_9:1"',
-        f'bash -euo pipefail -c "paseo permit allow {B} elicitation:call_9:1"',
-        f'bash -c -- "paseo permit allow {B} elicitation:call_9:1"',
-        f'eval "paseo permit allow {B} elicitation:call_9:1"',
-        f"xargs -I{{}} paseo permit allow {B} elicitation:call_9:1",
-        f'python3 -c \'import subprocess; subprocess.run(["paseo", "permit", "allow", "{B}", "elicitation:call_9:1"])\'',
-        f'node -e \'exec("paseo permit allow {B} elicitation:call_9:1")\'',
-        f'env -S "paseo permit allow {B} elicitation:call_9:1"',
-        f"env -S \"bash -c 'paseo permit allow {B} elicitation:call_9:1'\"",
-        f"sh -lc 'paseo permit allow {B} --all'",
-        f"paseo permit allow {B} tool-req-55 --input '{{\"answers\":{{\"q1\":\"yes\"}}}}'",
-        f"PASEO_HOST=vps-hub paseo permit allow {B} tool-req-55",
-        f"PASEO_HOME=/tmp/fake paseo permit allow {B} tool-req-55",
-        f"env -u PASEO_AGENT_ID paseo permit allow {B} tool-req-55",
-        f'paseo permit allow {B} "unclosed-quote',
+def test_hook_denies_mcp_respond_to_permission_elicitation_and_peer(tmp_path):
+    agents = [
+        {"id": A, "status": "idle", "labels": {}},
+        {"id": B, "status": "idle", "labels": {}},
     ]
-    for cmd in blocked_cmds:
-        out = _run_hook(hook_env, "Bash", {"command": cmd})
-        assert out is not None, f"expected deny for: {cmd}"
-        assert out["hookSpecificOutput"]["permissionDecision"] == "deny", f"expected deny for: {cmd}"
+    perms = [
+        {"agentId": B, "request": {"id": "tool-req-9", "kind": "tool", "toolName": "Bash"}},
+    ]
+    with FakeUnixPaseoDaemon(tmp_path / "paseo.sock", agents=agents, permissions=perms) as daemon:
+        hook_env = _daemon_hook_env(daemon.url, tmp_path)
 
-    # Owned child non-elicitation tool approval allowed through hook (MCP, Bash, and Bash with redirections — MEDIUM 2).
-    assert _run_hook(
-        hook_env,
-        "mcp__paseo__respond_to_permission",
-        {"agentId": B, "requestId": "tool-req-55", "response": {"behavior": "allow"}},
-    ) is None
-    assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow {B} tool-req-55"}) is None
-    assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow -o json {B} tool-req-55 2>&1"}) is None
-    assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow {B} tool-req-55 > /tmp/out.json"}) is None
+        out = _run_hook(
+            hook_env,
+            "mcp__paseo__respond_to_permission",
+            {
+                "agentId": B,
+                "requestId": "elicitation:call_195963202998480703:6",
+                "response": {"behavior": "allow", "updatedInput": {"answers": {"q1": "opt1"}}},
+            },
+        )
+        assert out is not None
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "elicitation" in out["hookSpecificOutput"]["permissionDecisionReason"].lower()
+
+        out_peer = _run_hook(
+            hook_env,
+            "mcp__paseo__respond_to_permission",
+            {"agentId": B, "requestId": "tool-req-9", "response": {"behavior": "allow"}},
+        )
+        assert out_peer is not None
+        assert out_peer["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "not the verified parent/lead owner" in out_peer["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_hook_denies_bash_wrappers_subshells_env_and_allows_owned_child_with_redirections(tmp_path):
+    agents = [
+        {"id": A, "status": "idle", "labels": {}},
+        {"id": B, "status": "idle", "labels": {"paseo.parent-agent-id": A}},
+    ]
+    perms = [
+        {"agentId": B, "request": {"id": "tool-req-55", "kind": "tool", "toolName": "Bash"}},
+        {"agentId": B, "request": {"id": "opaque-plan-7", "kind": "plan", "toolName": "custom"}},
+    ]
+    with FakeUnixPaseoDaemon(tmp_path / "paseo.sock", agents=agents, permissions=perms) as daemon:
+        hook_env = _daemon_hook_env(daemon.url, tmp_path)
+
+        # All wrapper / shell-keyword / bash -c / eval / xargs / watch / parallel / interpreter /
+        # respond_to_permission (without "permit") / -o / --input / inline PASEO_HOST / PASEO_HOME /
+        # unclosed-quote / non-tool opaque card forms blocked.
+        blocked_cmds = [
+            f"paseo permit allow {B} elicitation:call_9:1",
+            f"paseo permit allow {B} opaque-plan-7",
+            f"paseo -o json permit allow {B} elicitation:call_9:1",
+            f"paseo -qo json permit allow {B} --all",
+            f"command paseo permit allow {B} elicitation:call_9:1",
+            f"exec paseo permit allow {B} elicitation:call_9:1",
+            f"timeout 30 paseo permit allow {B} elicitation:call_9:1",
+            f"gtimeout 30 paseo permit allow {B} elicitation:call_9:1",
+            f"nohup rtk paseo permit allow {B} elicitation:call_9:1",
+            f"if true; then paseo permit allow {B} elicitation:call_9:1; fi",
+            f"2>/dev/null paseo permit allow {B} elicitation:call_9:1",
+            f'bash -c "paseo permit allow {B} elicitation:call_9:1"',
+            f'bash -euo pipefail -c "paseo permit allow {B} elicitation:call_9:1"',
+            f'bash -c -- "paseo permit allow {B} elicitation:call_9:1"',
+            f'eval "paseo permit allow {B} elicitation:call_9:1"',
+            f"xargs -I{{}} paseo permit allow {B} elicitation:call_9:1",
+            f"watch 'paseo permit allow {B} elicitation:call_9:1'",
+            f"watch --interval 1 paseo permit allow {B} elicitation:call_9:1",
+            f"parallel 'paseo permit allow {{}} elicitation:call_9:1' ::: {B}",
+            f"parallel paseo permit allow {B} {{}} ::: elicitation:call_9:1",
+            f'python3 -c \'import subprocess; subprocess.run(["paseo", "permit", "allow", "{B}", "elicitation:call_9:1"])\'',
+            f'python3 -c \'import ade_paseo_client as pc; pc.PaseoClient().call_tool("respond_to_permission", {{"agentId": "{B}"}})\'',
+            f'node -e \'exec("paseo permit allow {B} elicitation:call_9:1")\'',
+            f'node -e \'rpc("respond_to_permission", "{B}")\'',
+            f'env -S "paseo permit allow {B} elicitation:call_9:1"',
+            f"env -S \"bash -c 'paseo permit allow {B} elicitation:call_9:1'\"",
+            f"sh -lc 'paseo permit allow {B} --all'",
+            f"paseo permit allow {B} tool-req-55 --input '{{\"answers\":{{\"q1\":\"yes\"}}}}'",
+            f"PASEO_HOST=vps-hub paseo permit allow {B} tool-req-55",
+            f"PASEO_HOME=/tmp/fake paseo permit allow {B} tool-req-55",
+            f"env -u PASEO_AGENT_ID paseo permit allow {B} tool-req-55",
+            f'paseo permit allow {B} "unclosed-quote',
+        ]
+        for cmd in blocked_cmds:
+            out = _run_hook(hook_env, "Bash", {"command": cmd})
+            assert out is not None, f"expected deny for: {cmd}"
+            assert out["hookSpecificOutput"]["permissionDecision"] == "deny", f"expected deny for: {cmd}"
+
+        # Non-tool opaque card also denied via MCP even for owned child (end-to-end kind preservation).
+        out_plan_mcp = _run_hook(
+            hook_env,
+            "mcp__paseo__respond_to_permission",
+            {"agentId": B, "requestId": "opaque-plan-7", "response": {"behavior": "allow"}},
+        )
+        assert out_plan_mcp is not None
+        assert out_plan_mcp["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "plan" in out_plan_mcp["hookSpecificOutput"]["permissionDecisionReason"].lower()
+
+        # Owned child verified kind='tool' approval allowed through hook (MCP, Bash, and Bash with redirections).
+        assert _run_hook(
+            hook_env,
+            "mcp__paseo__respond_to_permission",
+            {"agentId": B, "requestId": "tool-req-55", "response": {"behavior": "allow"}},
+        ) is None
+        assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow {B} tool-req-55"}) is None
+        assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow -o json {B} tool-req-55 2>&1"}) is None
+        assert _run_hook(hook_env, "Bash", {"command": f"paseo permit allow {B} tool-req-55 > /tmp/out.json"}) is None

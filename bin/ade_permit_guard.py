@@ -13,15 +13,18 @@ This module provides one shared, fail-closed decision engine used by:
   - `claude/hooks/archived_send_gate.py` (PreToolUse hook for Bash and `mcp__.*respond_to_permission`)
 
 Rules:
-  1. Non-agent operator CLI shells (no agent-session env markers and `require_agent_caller=False`)
-     pass through.
+  1. Non-agent CLI calls pass through only when `require_agent_caller=False` and `sender` is empty
+     (library callers outside an agent context). Both `bin/ade-paseo-guard` (`libexec/agent-bin/paseo`,
+     an agent-only PATH shim) and `claude/hooks/archived_send_gate.py` pass `require_agent_caller=True`
+     unconditionally so `env -i` / stripped environments still fail closed.
   2. Operator question / plan / mode / elicitation cards are ALWAYS refused for agent callers —
      detected by `requestId` (`elicitation:*`, `ask_question`, `askuserquestion`,
      `request_user_input`, `exit_plan_mode`, `enter_plan_mode`, `switch_mode`), question-answer
      response payload (`answers`, `selectedActionId`, CLI `--input`/`--updated-input` JSON),
      `--all`, or the target's live `PendingPermissions` metadata (checking both exact and prefix
-     matches on `id`, `tool`, `toolName`, `name`, and `kind`). Prefix-only `requestId`s are
-     refused to prevent prefix-bypass of elicitation cards. No env override bypasses this rule.
+     matches on `id`, `tool`, `toolName`, `name`, and `kind`). Prefix-only `requestId`s and
+     matched pending permissions lacking a verified `kind == "tool"` fail closed. No env override
+     bypasses this rule.
   3. Non-elicitation permission responses from an agent caller are allowed ONLY when the caller
      proves direct ownership of the target via `ade_send_guard.owner_proof` (`ParentAgentId`
      lineage or `ade.lead` lineage) on the local daemon, or an exact operator CLI override
@@ -43,19 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_send_guard as sg  # noqa: E402
 
 ALLOW_PEER_PERMIT_ENV = "ADE_ALLOW_PEER_PERMIT"  # <target_uuid>:<req_id>; never overrides elicitation
-PASEO_BIN_ENV = "ADE_PERMIT_GUARD_PASEO"  # explicit paseo binary override for CLI probes (tests, no PATH reordering)
 EXIT_REFUSED = 4
-
-AGENT_SESSION_ENV_MARKERS = (
-    "PASEO_AGENT_ID",
-    "PASEO_WORKSPACE_ID",
-    "PASEO_AGENT_CWD",
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "PI_SESSION_ID",
-    "ADE_CLAIM_ID",
-)
 
 _ELICITATION_RE = re.compile(
     r"(^elicitation:|elicitation|ask[_-]?user[_-]?question|ask[_-]?question|"
@@ -111,12 +102,6 @@ _PERMIT_BOOL_OPTS = frozenset({
     "--no-headers",
     "--interrupt",
 })
-
-
-def is_agent_environment(env: Mapping[str, str] | None = None) -> bool:
-    """True when the process environment carries any agent-session indicator."""
-    proc_env = os.environ if env is None else env
-    return any(bool((proc_env.get(k) or "").strip()) for k in AGENT_SESSION_ENV_MARKERS)
 
 
 def _short_cluster_takes_value(tok: str, value_short_chars: str) -> str | None:
@@ -510,48 +495,75 @@ def check_permit_call(
                 f"specify the full exact requestId (failing closed against prefix bypass)"
             ),
         )
-
     if allow_peer_override and allow_peer_override.strip() == f"{target_id}:{request_id}":
         return PermitDecision(allowed=True, proof=f"operator-override:{target_id}:{request_id}")
 
     proof = sg.owner_proof(target_id, caller, inspect, ls_label, state_dir=state_dir, home=home)
-    if proof:
-        return PermitDecision(allowed=True, proof=proof)
+    if not proof:
+        return PermitDecision(
+            allowed=False,
+            reason=(
+                f"refused: caller {caller} is not the verified parent/lead owner of target {target_id}; "
+                f"peer agents must never answer another top-level agent's permission or ask_question cards "
+                f"(see getpaseo/paseo#12787)"
+            ),
+        )
 
-    return PermitDecision(
-        allowed=False,
-        reason=(
-            f"refused: caller {caller} is not the verified parent/lead owner of target {target_id}; "
-            f"peer agents must never answer another top-level agent's permission or ask_question cards "
-            f"(see getpaseo/paseo#12787)"
-        ),
-    )
+    # Fail closed unless the exact pending permission is present on the target with verified
+    # `kind == "tool"` (blocks stripped CLI-mode `{id, tool}` responses, empty/omitted
+    # `list_pending_permissions()`, or `ADE_PASEO_TRANSPORT=cli` from bypassing non-tool card refusal).
+    exact_matches = [pending_item for item_id, pending_item in matches if item_id == request_id]
+    if not exact_matches:
+        return PermitDecision(
+            allowed=False,
+            reason=(
+                f"refused: pending permission {request_id!r} not found on target {target_id} "
+                f"with verified kind='tool'; failing closed against non-tool operator cards"
+            ),
+        )
+    for pending_item in exact_matches:
+        kind_val = str(pending_item.get("kind") or pending_item.get("Kind") or "").strip().lower()
+        if kind_val != "tool":
+            return PermitDecision(
+                allowed=False,
+                reason=(
+                    f"refused: pending permission {request_id!r} lacks verified kind='tool' "
+                    f"(got {kind_val or 'missing'!r}); failing closed against non-tool operator cards"
+                ),
+            )
+
+    return PermitDecision(allowed=True, proof=proof)
 
 
 def _merge_raw_pending_permissions(
     record: dict[str, Any],
     raw_items: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Enrich `PendingPermissions` with full kind-preserving `request` dicts from `list_pending_permissions()`."""
+    """Strictly validate and enrich `PendingPermissions` with full kind-preserving `request` dicts."""
+    if not isinstance(raw_items, list):
+        raise ValueError("list_pending_permissions did not return a list")
     target_id = record.get("Id")
     by_id: dict[str, dict[str, Any]] = {}
     for entry in raw_items:
         if not isinstance(entry, dict):
-            continue
-        if target_id and entry.get("agentId") and entry.get("agentId") != target_id:
-            continue
+            raise ValueError("malformed list_pending_permissions entry (not a dict)")
+        entry_agent = entry.get("agentId")
+        if not isinstance(entry_agent, str) or not entry_agent.strip():
+            raise ValueError("malformed list_pending_permissions entry (missing agentId)")
         req = entry.get("request")
-        if isinstance(req, dict):
-            req_id = next((req[k] for k in ("id", "Id", "requestId") if isinstance(req.get(k), str) and req[k]), "")
-            if req_id:
-                by_id[req_id] = req
-    if not by_id:
-        return record
+        if not isinstance(req, dict):
+            raise ValueError("malformed list_pending_permissions entry (missing request dict)")
+        if target_id and entry_agent != target_id:
+            continue
+        req_id = next((req[k] for k in ("id", "Id", "requestId") if isinstance(req.get(k), str) and req[k]), "")
+        if not req_id:
+            raise ValueError("malformed list_pending_permissions request (missing id)")
+        by_id[req_id] = req
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in record.get("PendingPermissions") or []:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("malformed PendingPermissions entry on agent record")
         iid = next((item[k] for k in ("id", "Id", "requestId") if isinstance(item.get(k), str) and item[k]), "")
         if iid and iid in by_id:
             merged.append({**item, **by_id[iid]})
@@ -573,14 +585,12 @@ def default_inspect_and_ls(
 
     In daemon mode, enriches `PendingPermissions` from `PaseoClient.list_pending_permissions()` so
     `kind` (`question`, `plan`, `mode`, `other`, `tool`) is preserved rather than stripped by
-    `snapshot_to_inspect_dict()`. When `ADE_PERMIT_GUARD_PASEO` is set, uses that explicit binary
-    path for CLI probes instead of relying on `PATH` ordering.
+    `snapshot_to_inspect_dict()`. Never honors spoofable binary-override environment variables.
     """
     probe_env = dict(os.environ if env is None else env)
-    explicit_bin = (probe_env.get(PASEO_BIN_ENV) or "").strip()
     pc_mod = getattr(sg, "paseo_client", None)
-    use_daemon = (not explicit_bin) and pc_mod is not None and pc_mod.transport_mode(env=probe_env) == "daemon"
-    paseo_bin = "paseo" if use_daemon else (explicit_bin or paseo)
+    use_daemon = pc_mod is not None and pc_mod.transport_mode(env=probe_env) == "daemon"
+    paseo_bin = "paseo" if use_daemon else paseo
     base_inspect = sg.paseo_inspect(paseo_bin, env=probe_env)
     ls_label = sg.paseo_ls_label(paseo_bin, env=probe_env)
 
@@ -588,17 +598,17 @@ def default_inspect_and_ls(
         return base_inspect, ls_label
 
     client = None
+    cached_raw_perms: list[dict[str, Any]] | None = None
 
     def kind_preserving_inspect(ident: str) -> dict[str, Any]:
-        nonlocal client
+        nonlocal client, cached_raw_perms
         rec = base_inspect(ident)
         if not isinstance(rec, dict):
             return rec
-        if not rec.get("PendingPermissions"):
-            return rec
-        if client is None:
-            client = pc_mod.PaseoClient(env=probe_env, timeout=10)
-        raw_perms = client.list_pending_permissions()
-        return _merge_raw_pending_permissions(rec, raw_perms)
+        if cached_raw_perms is None:
+            if client is None:
+                client = pc_mod.PaseoClient(env=probe_env, timeout=10)
+            cached_raw_perms = client.list_pending_permissions()
+        return _merge_raw_pending_permissions(rec, cached_raw_perms)
 
     return kind_preserving_inspect, ls_label

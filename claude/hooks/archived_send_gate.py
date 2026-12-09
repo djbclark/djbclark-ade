@@ -716,7 +716,12 @@ _PERMIT_SHELL_KEYWORDS = frozenset({
 _PERMIT_PLAIN_WRAPPERS = frozenset({"command", "exec", "nohup", "rtk", "builtin"})
 _PERMIT_TIMEOUT_VAL_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
 _PERMIT_INTERPRETERS = frozenset({"python", "python3", "perl", "ruby", "node", "bun", "osascript"})
-_PERMIT_XARGS_VAL_OPTS = frozenset({"-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-d", "-E", "--max-args", "--max-procs", "--replace", "--delimiter"})
+_PERMIT_XARGS_VAL_OPTS = frozenset({
+    "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-d", "-E",
+    "--max-args", "--max-procs", "--replace", "--delimiter",
+})
+_PERMIT_WATCH_VAL_OPTS = frozenset({"-n", "--interval", "-d", "--differences"})
+_PERMIT_PARALLEL_VAL_OPTS = frozenset({"-j", "--jobs", "-n", "--max-args", "-I", "-C", "--colsep", "-S", "--sshlogin"})
 _PERMIT_INLINE_INVOCATION_RE = re.compile(r"\bpaseo\b.*\bpermit\b.*\b(allow|deny)\b|\brespond_to_permission\b", re.IGNORECASE | re.DOTALL)
 
 
@@ -764,8 +769,9 @@ def _strip_shell_redirections(words: list[str]) -> list[str]:
 
 
 def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, _depth: int = 0) -> str | None:
-    """Return a denial reason if a Bash command invokes `paseo permit allow|deny` improperly."""
-    if "permit" not in command:
+    """Return a denial reason if a Bash command invokes `paseo permit allow|deny` or `respond_to_permission` improperly."""
+    low = command.lower()
+    if "permit" not in low and "respond_to_permission" not in low:
         return None
     if _depth > 4:
         return "Blocked by archived_send_gate: nested shell depth exceeded while checking `paseo permit`; failing closed."
@@ -865,7 +871,7 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
                     i += 1
                 if i < len(words):
                     i += 1  # duration argument
-            elif base in ("xargs", "watch", "parallel"):
+            elif base == "xargs":
                 i += 1
                 progressed = True
                 while i < len(words) and words[i].startswith("-"):
@@ -881,6 +887,33 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
             continue
         cmd_name = Path(words[i]).name
         if cmd_name in NO_RUN:
+            continue
+        if cmd_name in ("watch", "parallel"):
+            val_opts = _PERMIT_WATCH_VAL_OPTS if cmd_name == "watch" else _PERMIT_PARALLEL_VAL_OPTS
+            j = i + 1
+            while j < len(words) and words[j].startswith("-"):
+                if words[j] == "--":
+                    j += 1
+                    break
+                opt_name = words[j].partition("=")[0]
+                if "=" not in words[j] and opt_name in val_opts and j + 1 < len(words):
+                    j += 2
+                    continue
+                j += 1
+            rest = words[j:]
+            if cmd_name == "parallel" and ":::" in rest:
+                rest = rest[: rest.index(":::")]
+            if rest:
+                sub_env = dict(proc_env)
+                if unset_sender:
+                    sub_env.pop("PASEO_AGENT_ID", None)
+                if inline_host:
+                    sub_env["PASEO_HOST"] = inline_host
+                if inline_home:
+                    sub_env["PASEO_HOME"] = inline_home
+                sub_reason = _permit_reason_for_bash(" ".join(rest), env=sub_env, _depth=_depth + 1)
+                if sub_reason:
+                    return sub_reason
             continue
         if cmd_name == "eval":
             eval_str = " ".join(words[i + 1 :])
