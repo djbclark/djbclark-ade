@@ -6246,7 +6246,9 @@ def main(argv: list[str] | None = None) -> int:
                         "rank": alt_svc.rank_for(k),
                     })
                 _cwd_raw = getattr(args, "cwd", None)
-                _repo_slug = Path(_cwd_raw).expanduser().name if isinstance(_cwd_raw, str) and _cwd_raw.strip() else None
+                _repo_slug = override_repo_of(args) or (
+                    Path(_cwd_raw).expanduser().name if isinstance(_cwd_raw, str) and _cwd_raw.strip() else None
+                )
                 hp = _fr.select_host_for_slice(
                     kind=k,
                     ranked_candidates=cands,

@@ -683,6 +683,52 @@ def test_warm_repo_locality_and_hybrid_affinity_selection() -> None:
     assert hp_heavy.target_host == "bigmac"
 
 
+def test_route_agent_plan_resolves_canonical_repo_from_worktree_for_warm_repo_locality(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Planning from a linked worktree (`tendcf-feature-wt`) or without `--cwd` resolves canonical repo slug."""
+    import io
+    import subprocess
+    from unittest import mock
+    import route_agent as ra
+
+    main_repo = tmp_path / "tendcf"
+    wt_repo = tmp_path / "tendcf-feature-wt"
+    subprocess.run(["git", "init", str(main_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "T"], check=True)
+    (main_repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(main_repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-b", "feat", str(wt_repo)], check=True, capture_output=True)
+
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(interactive_host="bigmac", now_ts=now_ts)
+    # Give mac and vps-hub identical capacity, with warm_repos=["tendcf"] ONLY on mac!
+    snap["beacons"]["mac"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": ["tendcf"]})
+    snap["beacons"]["vps-hub"].update({"running_agents": 1, "max_agents": 14, "load1_per_core": 0.4, "mem_avail_mb": 12000, "mem_total_mb": 18432, "warm_repos": []})
+
+    IDLE = {
+        "codex": {"remaining": 90.0, "resets_in_s": 7200, "pace": "under", "source": "test"},
+    }
+    lead = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(afr, "load_fleet_snapshot", lambda *_a, **_kw: snap)
+    monkeypatch.setattr(afr, "read_online_server_ids", lambda *_a, **_kw: {"srv_mac", "srv_vps"})
+    monkeypatch.setattr(afr, "local_host_name", lambda: "bigmac")
+    monkeypatch.setattr(afr.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(afr.time, "time", lambda: now_ts)
+    monkeypatch.setattr(ra, "load_snapshot", lambda *_a, **_kw: (IDLE, 60.0))
+    monkeypatch.setattr(ra, "operator_disabled", lambda *_a, **_kw: set())
+
+    buf = io.StringIO()
+    with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", io.StringIO()):
+        rc = ra.main(["plan", "--kinds", "code", "--lead", lead, "--slice", "s1", "--cwd", str(wt_repo), "--json"])
+    assert rc == 0
+    sl = json.loads(buf.getvalue())["slices"][0]
+    assert sl["target_host"] == "mac"
+
+
+
 
 
 
