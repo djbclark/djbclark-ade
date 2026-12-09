@@ -47,6 +47,7 @@ FLEET_KEYS: frozenset[str] = frozenset({
     "default_build_os",
     "headless_mac_min_battery_pct",
     "headless_mac_require_ac_for_builds",
+    "frontier_nats_ledger",
     "profiles",
     "sync_deny",
     "host",
@@ -203,6 +204,7 @@ class FleetConfig:
     headless_mac_require_ac_for_builds: bool
     profiles: dict[str, dict[str, Any]]
     sync_deny_patterns: tuple[str, ...]
+    frontier_nats_ledger: bool = False
     hosts: tuple[HostConfig, ...] = ()
     base_path: str = ""
     overlay_path: str | None = None
@@ -256,6 +258,7 @@ class FleetConfig:
                 "default_build_os": self.default_build_os,
                 "headless_mac_min_battery_pct": self.headless_mac_min_battery_pct,
                 "headless_mac_require_ac_for_builds": self.headless_mac_require_ac_for_builds,
+                "frontier_nats_ledger": self.frontier_nats_ledger,
                 "profiles": copy.deepcopy(self.profiles),
                 "sync_deny": {"patterns": list(self.sync_deny_patterns)},
                 "host": [h.to_dict() for h in self.hosts],
@@ -681,6 +684,14 @@ def _validate_fleet_document(
     elif require_base_defaults:
         raise FleetConfigError(f"{source}: [fleet].headless_mac_require_ac_for_builds is required")
 
+    if "frontier_nats_ledger" in fleet:
+        v = fleet["frontier_nats_ledger"]
+        if not isinstance(v, bool):
+            raise FleetConfigError(
+                f"{source}: [fleet].frontier_nats_ledger must be a boolean"
+            )
+        out["frontier_nats_ledger"] = v
+
     if "profiles" in fleet:
         profiles = fleet["profiles"]
         if not isinstance(profiles, dict):
@@ -820,6 +831,7 @@ def load_fleet_config(
         default_build_os=str(pick("default_build_os")),
         headless_mac_min_battery_pct=float(pick("headless_mac_min_battery_pct")),
         headless_mac_require_ac_for_builds=bool(pick("headless_mac_require_ac_for_builds")),
+        frontier_nats_ledger=bool(pick("frontier_nats_ledger") or False),
         profiles=merged_profiles,
         sync_deny_patterns=tuple(merged_patterns),
         hosts=tuple(hosts),

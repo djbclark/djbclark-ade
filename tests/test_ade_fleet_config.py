@@ -298,6 +298,21 @@ def test_repo_fleet_config_rejects_bad_values(tmp_path: Path, body: str, match: 
         fc.load_repo_fleet_config(repo)
 
 
+def test_frontier_nats_ledger_config_default_and_overlay(tmp_path: Path):
+    base = fc.load_fleet_config(root=REPO, include_overlay=False)
+    assert base.frontier_nats_ledger is False
+    assert base.to_dict()["fleet"]["frontier_nats_ledger"] is False
+
+    ov_ok = _write_overlay(tmp_path / "ok.toml", "[fleet]\nfrontier_nats_ledger = true\n")
+    merged = fc.load_fleet_config(root=REPO, overlay_path=ov_ok)
+    assert merged.frontier_nats_ledger is True
+
+    ov_bad = _write_overlay(tmp_path / "bad.toml", '[fleet]\nfrontier_nats_ledger = "yes"\n')
+    with pytest.raises(fc.FleetConfigError, match="frontier_nats_ledger must be a boolean"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov_bad)
+
+
+
 def test_repo_fleet_config_rejects_symlinks(tmp_path: Path):
     repo = tmp_path / "symrepo"
     (repo / ".ade").mkdir(parents=True)
