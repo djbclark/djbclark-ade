@@ -1541,3 +1541,17 @@ def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monke
     assert d["unavailable_hosts"] == [{"host": "remote", "server_id": "remote-daemon",
                                        "reason": "refresh failed"}]
     assert sweep.pending()
+
+
+def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch):
+    endpoint = "wss://remote.example.test:7263"
+    env = {"PASEO_AGENT_ID": CALLER}
+    client = tell.RemoteIdleClient("remote-daemon", endpoint, env)
+    calls = []
+    def fail_ambiguous(argv, **kwargs):
+        calls.append((argv, kwargs["env"]))
+        raise tell.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+    monkeypatch.setattr(tell.subprocess, "run", fail_ambiguous)
+    assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
+    assert calls == [(["paseo", "--host", endpoint, "send", "--no-wait", "--json", "--behavior", "queue",
+                       REMOTE, "--prompt", "sweep prompt"], env)]
