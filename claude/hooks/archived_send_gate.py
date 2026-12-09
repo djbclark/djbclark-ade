@@ -816,7 +816,20 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
                             unset_sender = True
                         i += 2
                         continue
-                    if words[i] in ("-C", "-S") and i + 1 < len(words):
+                    if words[i] == "-C" and i + 1 < len(words):
+                        i += 2
+                        continue
+                    if words[i] == "-S" and i + 1 < len(words):
+                        sub_env = dict(proc_env)
+                        if unset_sender:
+                            sub_env.pop("PASEO_AGENT_ID", None)
+                        if inline_host:
+                            sub_env["PASEO_HOST"] = inline_host
+                        if inline_home:
+                            sub_env["PASEO_HOME"] = inline_home
+                        sub_reason = _permit_reason_for_bash(words[i + 1], env=sub_env, _depth=_depth + 1)
+                        if sub_reason:
+                            return sub_reason
                         i += 2
                         continue
                     if "=" in words[i] and not words[i].startswith("-"):
@@ -836,7 +849,7 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
                         i += 1
                         break
                     i += 1
-            elif base == "timeout":
+            elif base in ("timeout", "gtimeout"):
                 i += 1
                 progressed = True
                 while i < len(words) and words[i].startswith("-"):
@@ -856,13 +869,37 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
         if cmd_name in NO_RUN:
             continue
         if cmd_name in SHELLS:
-            # Inspect nested `bash -c "..."` / `sh -c "..."` commands recursively.
+            # Inspect nested `bash -c "..."`, `bash -euo pipefail -c "..."`, `bash -c -- "..."` commands recursively.
             j = i + 1
             while j < len(words):
-                if words[j] in ("-c", "-lc", "-ec", "-euo") or (
-                    words[j].startswith("-") and not words[j].startswith("--") and "c" in words[j][1:]
-                ):
-                    if j + 1 < len(words):
+                tok = words[j]
+                if tok == "--":
+                    break
+                if re.fullmatch(r"-[A-Za-z]*o", tok) and j + 1 < len(words):
+                    # Option like `-o pipefail` or `-euo pipefail` consumes the next word as shell option name.
+                    if "c" in tok[1:]:
+                        # Combined `-oc pipefail <cmd>` (unlikely but safe): inspect cmd after option value.
+                        if j + 2 < len(words):
+                            k = j + 3 if words[j + 2] == "--" else j + 2
+                            if k < len(words):
+                                sub_env = dict(proc_env)
+                                if unset_sender:
+                                    sub_env.pop("PASEO_AGENT_ID", None)
+                                if inline_host:
+                                    sub_env["PASEO_HOST"] = inline_host
+                                if inline_home:
+                                    sub_env["PASEO_HOME"] = inline_home
+                                sub_reason = _permit_reason_for_bash(words[k], env=sub_env, _depth=_depth + 1)
+                                if sub_reason:
+                                    return sub_reason
+                        break
+                    j += 2
+                    continue
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", tok):
+                    k = j + 1
+                    if k < len(words) and words[k] == "--":
+                        k += 1
+                    if k < len(words):
                         sub_env = dict(proc_env)
                         if unset_sender:
                             sub_env.pop("PASEO_AGENT_ID", None)
@@ -870,7 +907,7 @@ def _permit_reason_for_bash(command: str, env: dict[str, str] | None = None, *, 
                             sub_env["PASEO_HOST"] = inline_host
                         if inline_home:
                             sub_env["PASEO_HOME"] = inline_home
-                        sub_reason = _permit_reason_for_bash(words[j + 1], env=sub_env, _depth=_depth + 1)
+                        sub_reason = _permit_reason_for_bash(words[k], env=sub_env, _depth=_depth + 1)
                         if sub_reason:
                             return sub_reason
                     break

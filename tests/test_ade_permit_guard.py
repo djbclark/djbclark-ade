@@ -159,8 +159,12 @@ def test_agent_blocked_on_question_answers_payload_and_cli_input_json():
 
 
 def test_agent_blocked_on_real_paseo_pending_permissions_schema_and_prefix_bypass():
-    # Real `paseo agent inspect --json` emits {"id": ..., "tool": ...} (HIGH 2).
-    for tool_name in ("AskUserQuestion", "ask_question", "request_user_input", "ExitPlanMode", "EnterPlanMode", "SwitchMode"):
+    # Real `paseo agent inspect --json` emits {"id": ..., "tool": ...} (HIGH 2 + R2 LOW 1 Pi UI prompts).
+    for tool_name in (
+        "AskUserQuestion", "ask_question", "request_user_input",
+        "ExitPlanMode", "EnterPlanMode", "SwitchMode",
+        "select", "confirm", "input", "editor",
+    ):
         records = {
             A: {"Id": A, "Archived": False, "ParentAgentId": None},
             B: {
@@ -428,10 +432,15 @@ def test_hook_denies_bash_wrappers_subshells_env_and_allows_owned_child_with_red
         f"command paseo permit allow {B} elicitation:call_9:1",
         f"exec paseo permit allow {B} elicitation:call_9:1",
         f"timeout 30 paseo permit allow {B} elicitation:call_9:1",
+        f"gtimeout 30 paseo permit allow {B} elicitation:call_9:1",
         f"nohup rtk paseo permit allow {B} elicitation:call_9:1",
         f"if true; then paseo permit allow {B} elicitation:call_9:1; fi",
         f'2>/dev/null paseo permit allow {B} elicitation:call_9:1',
         f'bash -c "paseo permit allow {B} elicitation:call_9:1"',
+        f'bash -euo pipefail -c "paseo permit allow {B} elicitation:call_9:1"',
+        f'bash -c -- "paseo permit allow {B} elicitation:call_9:1"',
+        f'env -S "paseo permit allow {B} elicitation:call_9:1"',
+        f"env -S \"bash -c 'paseo permit allow {B} elicitation:call_9:1'\"",
         f"sh -lc 'paseo permit allow {B} --all'",
         f"paseo permit allow {B} tool-req-55 --input '{{\"answers\":{{\"q1\":\"yes\"}}}}'",
         f"PASEO_HOST=vps-hub paseo permit allow {B} tool-req-55",

@@ -314,6 +314,9 @@ def _dict_has_question_payload(obj: Any) -> str:
     return ""
 
 
+_PI_UI_QUESTION_TOOLS = frozenset({"select", "confirm", "input", "editor"})
+
+
 def _pending_item_is_elicitation(item: Any) -> str:
     if not isinstance(item, dict):
         return ""
@@ -322,8 +325,11 @@ def _pending_item_is_elicitation(item: Any) -> str:
         return f"pending request kind is {kind!r} (non-tool operator card)"
     for key in ("id", "Id", "requestId", "tool", "Tool", "toolName", "tool_name", "ToolName", "name", "Name"):
         val = item.get(key)
-        if isinstance(val, str) and _ELICITATION_RE.search(val):
-            return f"pending request {key}={val!r} is an operator question/plan/elicitation card"
+        if isinstance(val, str):
+            if _ELICITATION_RE.search(val):
+                return f"pending request {key}={val!r} is an operator question/plan/elicitation card"
+            if key not in ("id", "Id", "requestId") and val.strip().lower() in _PI_UI_QUESTION_TOOLS:
+                return f"pending request {key}={val!r} is an interactive UI prompt card"
     req_obj = item.get("request")
     if isinstance(req_obj, dict):
         return _pending_item_is_elicitation(req_obj)
