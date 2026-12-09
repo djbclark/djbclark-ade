@@ -1,8 +1,8 @@
-# Readiness note: cross-host approval failover (2026-12-07)
+# Readiness note: cross-host approval failover (updated 2026-12-09)
 
-**No cross-host PASS is claimed.** No host was named, provisioned, contacted or faulted.
-Production NATS, Paseo, credentials, routing and live seats were not touched. `mac` and
-`bigmac` were not used. The loopback runner is unchanged.
+**No cross-host PASS is claimed.** No external host was named, provisioned, contacted or faulted.
+Production NATS, Paseo, credentials, routing, firewall, Tailscale and live seats were not touched.
+`mac` and `bigmac` were not used. The loopback runner is unchanged.
 
 ## What passed locally (synthetic, one machine)
 
@@ -15,6 +15,12 @@ Result on 2026-12-09: **113 passed**, 0 skipped, exit 0. This includes controlle
 - The mutual-TLS client against a throwaway in-process fake gateway on 127.0.0.1: reads and compare-and-set work with the pinned certificate. Wrong pins, refused connections, error responses, and client-certificate requirements are handled. The client can retry the same compare-and-set after a timeout because it writes the keys it compares. A lower revision or a changed or missing cluster ID raises and latches the guard, which persists across restart when configured.
 - A mutation check (removing each safeguard in turn) failed at least one test for every safeguard but one. The survivor is the redundant execute-time effect comparison, which is also enforced earlier by reconcile.
 - Offline components: the scenario driver stops on failed stock discovery and invokes cleanup. Generated fixture certificates support strict TLS verification. The pinned remote sink kept one effect and one receipt after an induced lost reply, the TCP tunnel rejected a wrong pin, and the UDP relay refused an unenrolled source socket. Transport tests used temporary loopback listeners. The witness rejected a restored ledger with a higher revision and lower counters. Capture tests parsed synthetic packet metadata and exported counts.
+
+## Gate 1 local Linux process lifecycle (2026-12-09)
+
+One ephemeral Apple Linux container passed the controller lifecycle probe using pinned image `cfengine-build:u24` (`sha256:5855de024597f2b7bf2e8d2dc96083975aae95c5a9af5e8c649fb99a0b73697b`). It ran with `--network none`, read-only root, a private `/var/tmp` tmpfs and read-only mounts for project source and the temporary probe. No live Paseo or host state was mounted. Linux `procps-ng 4.0.4` confirmed the owned role process start-time and command handle; cleanup stopped that process, closed its registered port, and removed only the fixture root. A same-UID bystander retained its PID, start time and command, and an unrelated decoy listener remained open. The ephemeral container was removed after exit.
+
+This verifies local Linux process-handle and fixture-cleanup behavior only. The host service/route/firewall baseline was not observed, scenario role protocols were not run, and no cross-host result is claimed. The first container attempt failed during source transfer before Python started; this later authorized run completed the focused lifecycle check.
 
 ## Independent review
 
@@ -40,9 +46,9 @@ a cut while a connection handler is already unwinding.
 4. Operator authentication and signer custody: the envelope identity fields are unauthenticated strings; a signed output is recorded as `provenance_verified: false` and is never approval. This canary can only measure delivery and ledger behavior until a signature check against a pinned key exists.
 5. A restore to a point newer than the last witness checkpoint can evade the checkpoint comparison. The observer-side writer advances the checkpoint when invoked. The host controller must call it after each ledger change and deliver the updated checkpoint to readers through a protected path. The checkpoint JSON has no standalone signature.
 6. The rendered etcd command restricts membership to certificates from the fixture CA only (use a CA created for this fixture alone); it does not enforce `tls.client_identity`, and one certificate per host serves as both server and client certificate. Verify the etcd 3.7.4 identity-restriction flags and use separate server and client certificates before any run.
-7. The scenario driver uses an injected controller. Binding the role actions to approved host processes, validating the generated NATS configuration with the pinned server, routing UDX and etcd through the fixture links, and running packet capture with per-host grants remain open. See [the plan](XHOST-PLAN.md#viii-offline-entry-points-and-remaining-integration).
-8. Linux behavior of the process-handle code (`ps` output, pid reuse windows): `xhost_controller.py` now starts pinned foreground processes grouped by fixture roles A/B/C/W, rolls back owned processes on partial startup, and cleans only the fixture root after registered loopback ports close. A focused lifecycle test passed on the current macOS host with the Linux platform guard enabled for that API test; this is not Linux/procps evidence. The first authorized container attempt failed before Python started, and the current ruling stopped further container retries.
-9. The local controller is not yet connected to `run_actions`: role protocol clients for the ledger/NATS/peer/sink, stock peer setup, link cuts, voter/sink snapshots, and host service/rule/route baseline evidence remain unimplemented. Cleanup reports the host baseline as `not_observed`; this is not a Gate 1 pass.
+7. The scenario driver uses an injected controller. Binding the role actions to approved host processes, validating the generated NATS configuration with the pinned server, routing UDX and etcd through fixture links, and running packet capture with per-host grants remain open. See [the plan](XHOST-PLAN.md#viii-offline-entry-points-and-remaining-integration).
+8. The Linux process-handle path was exercised with `procps-ng 4.0.4` in the Gate 1 local container probe above. This does not verify PID-reuse behavior across a real long-running host deployment.
+9. The controller is not yet connected to `run_actions`: role protocol clients for the ledger/NATS/peer/sink, stock peer setup, link cuts, voter/sink snapshots, and host service/rule/route baseline evidence remain unimplemented. Cleanup reports the host baseline as `not_observed`; the local process-lifecycle probe is not a complete Gate 1 scenario pass.
 
 ## Approval needed before any three-host run
 

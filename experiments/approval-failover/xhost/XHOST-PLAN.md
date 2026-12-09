@@ -122,8 +122,9 @@ records. A partial role-start failure rolls back earlier owned processes and
 retains the root and records. Cleanup verifies registered loopback ports are
 closed before deleting that exact root. It does not yet bind the scenario
 actions to ledger/NATS/peer/sink clients, stage role artifacts, implement
-fault/snapshot operations, or observe the host service/rule/route baseline. It
-cannot produce `run_actions` observations or cross-host evidence.
+fault/snapshot operations, or observe the host service/rule/route baseline. A
+local Linux process-lifecycle probe passed on 2026-12-09, but this is not a full
+`run_actions` result or cross-host evidence.
 
 - Bind `run_actions` to the approved fixture controller before attempting a
   cross-host run. The controller must implement the role operations, honor the
