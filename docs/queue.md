@@ -15,6 +15,8 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
+155. **Restore Pi question extension on mac** (2026-12-10; verified by `efd177cb`): `docs/pi-services.md` says every Pi host includes `npm:@juicesharp/rpiv-ask-user-question`, but `mac` (`srv_Tx7RCZhoP1fs`) lacks the package in `~/.pi/agent/settings.json`. The `com.djbclark.hourly-updates` LaunchAgent never calls `bin/ade-tool-updates` and its `PATH` omits `~/.local/bin`; `20-pi-extensions` skips when it cannot find `pi`. Wire the updater into the mac schedule with the user bin directory on its runtime `PATH`, then verify the package in Pi settings and a working question prompt on mac.
+
 154. **Automatic recovery of errored project leads** (operator, 2026-12-08): build a supervised, idempotent recovery controller that verifies failed owners and fresh routing evidence, launches a gated successor, and transfers owned work and claims through the existing role recovery procedure for enrolled projects. Prove failure recovery and a same-host pilot before unattended rollout. See [planned automatic project-lead recovery](nats-coordination.md#planned-automatic-project-lead-recovery) and the controlled recovery primitive from [#1126](https://github.com/djbclark/djbclark-ade/issues/1126).
 
 153. **Attach operator-opened Paseo tabs to repo leads** (2026-12-08): Blocked on a Paseo app/daemon contract that records authoritative, immutable operator-tab creation provenance and exposes it to plugins. Once available, ADE should use it to attach the tab to the live repo lead or atomically register it when no lead exists, queue notices idempotently, and preserve succession and role exclusions. Treat missing or unreadable provenance as ineligible.
