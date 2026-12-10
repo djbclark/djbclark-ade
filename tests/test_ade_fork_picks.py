@@ -272,7 +272,7 @@ def test_shipped_registry_is_valid():
         if "android-build-4" in by_id[pid]["targets"]:
             assert "fork-android-v0.17.5-r1" in by_id[pid]["notes"]
     assert by_id["paseo-pi-permission-selected-action"]["order"] < by_id["paseo-pi-ask-user-question-scope"]["order"]
-    assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"]
+    assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"] is False
     assert by_id["paseo-sync-sidebar-order"]["targets"] == ["desktop-build-2", "android-build-2"]
     assert by_id["paseo-sync-sidebar-order"]["status"] == "carried"
     assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "69ec526b8063f476421f458878577a5bbb10901b"
@@ -340,6 +340,7 @@ def test_shipped_registry_is_valid():
         assert entry["expected_head"] == sha
         assert entry["targets"] == targets
         assert entry["status"] == "carried"
+        assert "frdminc/paseo/pull/" not in (entry.get("upstream") or "")
     for pid, branch, sha, targets in (
         ("paseo-title-source-lock-hooks", "restore-title-source-11782", "fc4fb4156f96b03431f531cc8143e24beac5d4c0", ["desktop-build-13", "android-build-13"]),
         ("paseo-git-plugin-install-ref", "restore-git-ref-9665", "df48123e2068a8d7c77691d3d46c104a1e0d62bf", ["desktop-build-13"]),
