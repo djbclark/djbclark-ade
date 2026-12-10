@@ -89,7 +89,7 @@ performs it itself, including successor launch; no operator typing is required.
 Finish other writes/background jobs and prepare the briefing, then:
 
 ```
-bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --work-profile PROFILE | --auto-route] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...] [--window-exception ID]
+bin/ade-self-session handoff --checkpoint /absolute/path/brief.md --quiesced [--predecessor AGENT_ID] [--provider PROVIDER/MODEL | --work-profile PROFILE | --auto-route] [--scope-profile PROFILE] [--allow-scarce-pool] [--thinking LEVEL] [--title TEXT] [--role ROLE] [--goal TEXT] [--reason TEXT] [--worktree PATH ...] [--window-exception ID]
 ```
 
 `--quiesced` attests that other jobs/writes are finished. A running predecessor
@@ -1081,6 +1081,28 @@ bin/ade-self-session lifecycle --work-profile <done|external_waits|coordination|
 1. **Pre-compaction cost/quality decision (`bin/ade_lifecycle.py`):** compares actual context utilization/headroom (auto-probed via `bin/context-watch --json` when omitted, with provider-specific context readers for Codex, Antigravity, and Pi/OpenCode; Codex prefers its active rollout to recognize compaction, then uses an available native used/window pair from Paseo if the rollout is absent, and an input-only reading has unknown utilization without an explicit ceiling), expected next-work growth, compaction cost (~150k tokens) against cold-start + checkpoint + working-knowledge transfer cost, active transactions, and standing roles (`load-watch watcher show --json` with disk/chain fail-closed verification and merged disk/chain `ade.role`). `~81%` is an illustrative usual transfer zone for durable external-wait tails, not an unconditional cutoff: fresh successors (`< 60%`), active in-flight transactions below the wall (`< 88%`), deep `complex_code` working knowledge below the wall, and unavailable/stale/below-floor successor pools stay in-session (`keep_working`, or `compact` at `>= 88%` wall). When context utilization cannot be measured (`context.pct` is `null`, `compaction_risk: "unknown"`), top-level sessions that do not select `finish_archive` (including `done` sessions blocked by a standing role or unreadable claims) return the distinct `keep_working_context_unknown` decision (rather than `keep_working`) so callers never report an unmeasured session as verified-healthy. Standing roles and unreadable `ade_claims` never receive `finish_archive`.
 2. **Per-handoff route & effective router floor:** passing `--work-profile <PROFILE>` (or `--auto-route`) to `bin/ade-self-session handoff` evaluates eligible pools via `bin/route_agent.py plan --json` against each pool's **effective router floor** (`max(default_floor=15%, reserve_floor, plenty_min, estimate_floor, repo_scope_floor)` — surfacing why e.g. `codex` at 20% remaining is below its `estimate_floor(codex:judgment)=25%` even while above `aiuse`'s 5% display floor). Cheaper qualified leads are preferred for `external_waits`/`coordination`; `complex_code`/`security_review` escalate to `judgment`; frontier models (`astra`, `fable`) are never automatically selected or inherited on handoff (explicit `--provider PROVIDER/MODEL` is required); unattended mode is verified via `mode_plan` (keeping non-Pi -> Pi cross-provider handoffs blocked unless explicitly requested); and `lifecycle_routing` is recorded on the handoff transaction (and `--record-decision` appends an atomic `0600` `O_NOFOLLOW` JSONL line with 1 MiB tail rotation to `<state-dir>/lifecycle-decisions.jsonl`).
 3. **Canonical YAML `goal:` serialization & validation:** `claude/hooks/handoff-tools/session_log.py` serializes frontmatter with `width=10000` for single-line scalars and YAML `|` block scalars for multiline strings so long or multiline `goal:` values never wrap into multiline unquoted plain scalars, and `bin/ade_handoff_verify.py` rejects multiline unquoted `goal:` scalars (while accepting YAML `>` / `|` block scalars including indent-before-chomp headers like `>2-` and balanced internal quotes) to align with `bin/ade_self_session.py:checkpoint_frontmatter_goal`.
+
+### Routing scope and scope changes
+
+Give `handoff` both the remaining `--work-profile` and a `--scope-profile` based on the whole checkpoint. A brief can have
+an `external_waits` tail inside a `complex_code` research or architecture session. The router uses the more demanding
+profile. A structured top-level `ade.box=LEAD` or recognized lead role keeps judgment routing and high effort where the
+target exposes an effort setting. On older briefs, a research, architecture, implementation plan, or migration plan
+signal in both the checkpoint heading and the predecessor's live tab title also raises the floor. Title evidence cannot
+assign a lead role or lower the floor. Scope validation binds the routing decision to the checkpoint's preserved bytes.
+
+The successor reviews the entire checkpoint and includes the declared `scope_profile` in its acknowledgement when the
+transaction records an `attested_scope_profile`. If the scope cannot be attested, preserve the predecessor and report the
+disagreement. When a later request expands the work, check the active handoff before starting the expanded work.
+
+```sh
+bin/ade-self-session check-scope --record /absolute/path/handoff-PREDECESSOR_UUID.json --work-profile complex_code
+```
+
+`scope-ok` exits 0. `scope-upgrade-required` exits 1 and supplies `recommended_handoff_args` for routing the expanded
+scope. `scope-unverified` exits 1 when durable automatic-route evidence is missing. The check is read-only and uses live
+successor model and effort readback. A successor already verified at judgment and high effort can accept work at that
+level without a second handoff.
 
 ### H.1 Delegating from a Herdr pane (2026-12-05)
 

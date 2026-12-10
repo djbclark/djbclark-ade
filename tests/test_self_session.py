@@ -6224,6 +6224,133 @@ def _codex_handoff_setup(setup):
     return service, native, record, Path(record['record'])
 
 
+@pytest.fixture
+def scope_handoff(setup, monkeypatch):
+    import ade_lifecycle
+
+    service, native, checkpoint = _cross_setup(
+        setup,
+        pred_provider='codex',
+        pred_model='gpt-6-sol',
+        pred_mode='full-access',
+        pred_modes=[{'id': 'default'}, {'id': 'full-access'}],
+        succ_modes=[{'id': 'default'}, {'id': 'full-access'}],
+    )
+    monkeypatch.setattr(ade_lifecycle, '_load_snapshot_with_env', lambda *_: {})
+    kinds = []
+
+    def route_plan(argv, kwargs):
+        kind = argv[argv.index('--kinds') + 1]
+        kinds.append(kind)
+        model = 'gpt-6-luna' if kind == 'bulk' else 'gpt-6-sol'
+        output = {'stale': False, 'slices': [
+            {'service': 'codex', 'agent': 'codex', 'model': f'{model} --effort low', 'remaining': 86},
+        ]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(output), '')
+
+    native.route_plan_fn = route_plan
+    return service, native, checkpoint, kinds
+
+
+@pytest.mark.parametrize(('title', 'heading', 'labels', 'kind', 'thinking'), [
+    ('Research InfraFix IaC repair for tendcf, nix2cf, fiefd',
+     'TendCF / Fiefd Master Implementation Plan & Research Closeout', {}, 'judgment', 'high'),
+    ('Research InfraFix IaC repair', 'Watch CI', {}, 'bulk', 'low'),
+    ('Watch CI', 'TendCF / Fiefd Master Implementation Plan', {}, 'bulk', 'low'),
+    ('Watch CI', 'Watch CI', {'ade.box': 'LEAD', 'ade.repo': 'tendcf'}, 'judgment', 'high'),
+    ('Watch CI', 'Watch CI', {'ade.box': 'LEAD', 'ade.lead': PRED}, 'bulk', 'low'),
+])
+def test_handoff_floor_uses_structured_lead_or_corroborated_scope(scope_handoff, title, heading, labels, kind, thinking):
+    service, native, checkpoint, kinds = scope_handoff
+    native.rows[PRED].update(Name=title, Labels=labels)
+    checkpoint.write_text(
+        f'---\nrepo: tendcf\n---\n\n# Handoff: {heading}\n\n## Where We Are\n'
+        'The implementation plan is merged. Verify one pending site item and retire.\n',
+        encoding='utf-8',
+    )
+    record = service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    routing = record['lifecycle_routing']
+    assert kinds == [kind] and routing['selected']['kind'] == kind
+    assert routing['work_profile'] == 'external_waits'
+    assert routing['judgment_floor'] == (kind == 'judgment')
+    assert record['thinking'] == thinking
+    if routing['protected_brief']:
+        assert routing['scope_profile'] == 'complex_code'
+        assert not record['identity'].get('project_lead')
+
+
+def test_handoff_scope_attestation_and_live_upgrade_check(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code')
+    path = Path(record['record'])
+    assert kinds == ['judgment']
+    assert record['lifecycle_routing']['attested_scope_profile'] == 'complex_code'
+    with pytest.raises(ss.SessionError, match='ack must attest the whole-checkpoint scope_profile'):
+        accept(service, record, path)
+    assert service.status(path)['status'] == 'awaiting-ack'
+    ack_path = service.state / 'ack.json'
+    ack = json.loads(ack_path.read_text(encoding='utf-8'))
+    ack['scope_profile'] = 'complex_code'
+    ack_path.write_text(json.dumps(ack), encoding='utf-8')
+    assert service.accept(path, ack_path)['ack']['scope_profile'] == 'complex_code'
+    assert service.check_scope(path, 'complex_code')['status'] == 'scope-ok'
+    native.rows[SUCC]['Thinking'] = 'low'
+    result = service.check_scope(path, 'complex_code')
+    assert result['status'] == 'scope-upgrade-required'
+    assert result['recommended_handoff_args'] == [
+        '--work-profile', 'complex_code', '--scope-profile', 'complex_code', '--quiesced',
+    ]
+    assert native.archived == 0
+
+
+def test_wait_only_route_requires_upgrade_for_expanded_work(scope_handoff, monkeypatch, capsys):
+    service, native, checkpoint, kinds = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    path = Path(record['record'])
+    assert kinds == ['bulk'] and record['thinking'] == 'low'
+    accept(service, record, path)
+    assert service.check_scope(path, 'external_waits')['status'] == 'scope-ok'
+    before = path.read_bytes()
+    assert service.check_scope(path, 'routine_code')['status'] == 'scope-upgrade-required'
+    assert service.check_scope(path, 'complex_code')['status'] == 'scope-upgrade-required'
+    assert path.read_bytes() == before and native.archived == 0
+
+    import importlib.machinery
+    import importlib.util
+
+    cli_path = str(Path(ss.__file__).with_name('ade-self-session'))
+    loader = importlib.machinery.SourceFileLoader('ade_self_session_scope_cli', cli_path)
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(cli)
+    monkeypatch.setattr(cli, 'Service', lambda *_args, **_kwargs: service)
+    monkeypatch.setattr(sys, 'argv', [
+        'ade-self-session', 'check-scope', '--record', str(path), '--work-profile', 'complex_code',
+    ])
+    assert cli.main() == 1
+    assert json.loads(capsys.readouterr().out)['status'] == 'scope-upgrade-required'
+
+
+def test_automatic_handoff_rejects_lower_explicit_effort_and_checkpoint_drift(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    with pytest.raises(ss.SessionError, match='requires judgment and high effort'):
+        service.handoff(
+            checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code',
+            requested_thinking='low',
+        )
+    assert kinds == [] and native.created == 0
+
+    original_route = native.route_plan_fn
+
+    def route_changes_checkpoint(argv, kwargs):
+        checkpoint.write_text('# A different plan\n', encoding='utf-8')
+        return original_route(argv, kwargs)
+
+    native.route_plan_fn = route_changes_checkpoint
+    with pytest.raises(ss.SessionError, match='checkpoint changed after route selection'):
+        service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    assert kinds == ['bulk'] and native.created == 0
+
+
 def test_accept_still_rejects_model_or_thinking_mismatch(setup):
     service, native, record, path = _codex_handoff_setup(setup)
     native.rows[SUCC]['Model'] = 'gpt-6-sol'

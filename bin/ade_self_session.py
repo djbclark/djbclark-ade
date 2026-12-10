@@ -718,6 +718,39 @@ def usable_title(value):
         return None
 
 
+def protected_handoff_brief(checkpoint: str, title: str | None) -> bool:
+    """A research/planning heading corroborates the live title, as a one-way routing floor."""
+    lines = checkpoint.splitlines()
+    if lines and lines[0].strip() == '---':
+        end = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == '---'), None)
+        if end is None:
+            return False
+        lines = lines[end + 1:]
+    heading = next((line.strip() for line in lines if line.strip()), '')
+    protected = r'\b(?:research|architecture|(?:implementation|migration) plan)\b'
+    return bool(
+        heading.startswith('# ')
+        and re.search(protected, heading, re.IGNORECASE)
+        and re.search(protected, title or '', re.IGNORECASE)
+    )
+
+
+def structured_project_lead(source, labels, chain_identity):
+    return (
+        source.get('ParentAgentId') is None
+        and not labels.get('paseo.parent-agent-id')
+        and not labels.get('ade.lead')
+        and (
+            labels.get('ade.box') == 'LEAD'
+            or (
+                not labels.get('ade.box')
+                and isinstance(chain_identity, dict)
+                and chain_identity.get('project_lead') is True
+            )
+        )
+    )
+
+
 def utf16_len(text):
     return len(text.encode('utf-16-le')) // 2
 
@@ -1444,15 +1477,18 @@ class Service:
                 f'confirm the repository is private before pushing docs/handoffs/'
             )
 
-    def checkpoint(self, path, *, max_bytes=1024 * 1024, token):  # gitleaks:allow
+    def checkpoint(self, path, *, max_bytes=1024 * 1024, token, expected_sha=None):  # gitleaks:allow
         # User/agent-authored nonsecret briefing, not harvested credentials/logs.
         data = read_regular(path, max_bytes)
         if not data.strip() or len(data) > max_bytes:
             raise SessionError(f'checkpoint must be nonempty and at most {max_bytes // (1024 * 1024)} MiB')
         data.decode('utf-8')
+        sha = digest(data)
+        if expected_sha is not None and sha != expected_sha:
+            raise SessionError('checkpoint changed after route selection; nothing created')
         target = self.state / (token + '.checkpoint.md')
         write_atomic(target, data)
-        return str(target), digest(data)
+        return str(target), sha
 
     def validate_target_model(self, provider, model):
         try:
@@ -1700,7 +1736,7 @@ class Service:
                 else:
                     os.environ[key] = old
 
-    def auto_route_scarce(self, source, source_pool, requested_mode, cwd, *, role=None):
+    def auto_route_scarce(self, source, source_pool, requested_mode, cwd, *, role=None, require_judgment=False):
         """Find an eligible alternative pool verified through `mode_plan` via `route_agent.py plan --json`.
 
         Tries `judgment` first, then `code` (and `bulk` when a per-role substrate constraint is active),
@@ -1730,6 +1766,8 @@ class Service:
         if role_allowed is not None and not role_allowed:
             return None
         kinds_to_try = ('judgment', 'code', 'bulk') if role_allowed is not None else ('judgment', 'code')
+        if require_judgment:
+            kinds_to_try = ('judgment',)
         for kind in kinds_to_try:
             excluded = set(base_excluded)
             for _ in range(MAX_AUTO_ROUTE_ATTEMPTS):
@@ -1774,8 +1812,13 @@ class Service:
                         if _lc_scarce.is_frontier_model(target_model):
                             raise SessionError('frontier model not eligible for automatic scarce reroute')
                     except ImportError:
-                        pass
+                        if require_judgment:
+                            raise SessionError('cannot verify judgment effort') from None
                     effort = thinking_ident(spec[2]) if len(spec) == 3 else None
+                    if require_judgment and effort is not None:
+                        effort = _lc_scarce.cap_thinking_for_profile(effort, 'coordination', require_judgment=True)
+                        if effort is None or effort.lower() not in _lc_scarce.JUDGMENT_EFFORTS:
+                            raise SessionError('unverified judgment effort')
                     if target_provider == source.get('Provider') and target_model == source.get('Model'):
                         raise SessionError('candidate matches scarce predecessor')
                     candidate_plan = self.mode_plan(source, requested_mode, target_provider=target_provider)
@@ -1919,7 +1962,7 @@ class Service:
                 requested_title=None, requested_role=None, route_kind=None, requested_provider=None,
                 allow_scarce_pool=False, allow_public_checkpoint=False, predecessor=None, worktrees=None,
                 requested_goal=None, requested_reason=None, work_profile=None, auto_route_best=False,
-                window_exception=None, headless=False, migrate_host='local'):
+                scope_profile=None, window_exception=None, headless=False, migrate_host='local'):
         requester = self.actor()
         predecessor = requester if predecessor is None else ident(predecessor)
         cross_agent = predecessor != requester
@@ -1951,10 +1994,15 @@ class Service:
             raise SessionError('--provider and --route-kind are mutually exclusive')
         if (work_profile is not None or auto_route_best) and (requested_provider is not None or route_kind is not None):
             raise SessionError('--work-profile/--auto-route is mutually exclusive with --provider and --route-kind')
+        import ade_lifecycle
         if work_profile is not None:
-            import ade_lifecycle
             if work_profile not in ade_lifecycle.VALID_WORK_PROFILES or work_profile == 'done':
                 raise SessionError(f'unsupported handoff --work-profile: {work_profile!r}')
+        if scope_profile is not None:
+            if scope_profile not in ade_lifecycle.VALID_WORK_PROFILES or scope_profile == 'done':
+                raise SessionError(f'unsupported handoff --scope-profile: {scope_profile!r}')
+            if work_profile is None and not auto_route_best:
+                raise SessionError('--scope-profile requires --work-profile or --auto-route')
         explicit_provider = None if requested_provider is None else provider_model_ident(requested_provider)
         explicit_thinking = None if requested_thinking is None else thinking_ident(requested_thinking)
         explicit_title = None if requested_title is None else title_ident(requested_title)
@@ -2123,6 +2171,10 @@ class Service:
                     raise SessionError('existing transaction has a different requested goal; no create replayed')
                 if explicit_reason is not None and existing.get('reason') != explicit_reason:
                     raise SessionError('existing transaction has a different requested reason; no create replayed')
+                if scope_profile is not None:
+                    routing = existing.get('lifecycle_routing')
+                    if not isinstance(routing, dict) or routing.get('attested_scope_profile') != scope_profile:
+                        raise SessionError('existing transaction has a different scope attestation; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
                         (explicit_title is not None and prior.get('title') != explicit_title)
@@ -2212,6 +2264,10 @@ class Service:
             auto_route = None
             quota_reroute = None
             lifecycle_routing = None
+            classified_checkpoint_sha = None
+            chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
+            project_lead = structured_project_lead(source, src_labels, chain_id)
+            lead_floor = project_lead or ade_lifecycle.is_lead_role(effective_role)
             if route:
                 if requested_mode is not None:
                     raise SessionError('routed Pi handoff cannot preserve a restrictive mode')
@@ -2234,20 +2290,36 @@ class Service:
                         'honoring explicit --provider'
                     )
             elif work_profile is not None or auto_route_best:
-                import ade_lifecycle
                 profile = work_profile or 'coordination'
+                brief_data = read_regular(checkpoint, chk_cap)
+                classified_checkpoint_sha = digest(brief_data)
+                protected_brief = protected_handoff_brief(brief_data.decode('utf-8'), usable_title(source.get('Name')))
+                minimum_profiles = [profile]
+                if scope_profile is not None:
+                    minimum_profiles.append(scope_profile)
+                if protected_brief:
+                    minimum_profiles.append('complex_code')
+                admitted_scope = max(minimum_profiles, key=ade_lifecycle.VALID_WORK_PROFILES.index)
+                require_judgment = lead_floor or admitted_scope in ade_lifecycle.JUDGMENT_PROFILES
+                if (
+                    require_judgment
+                    and explicit_thinking is not None
+                    and explicit_thinking.lower() not in ade_lifecycle.JUDGMENT_EFFORTS
+                ):
+                    raise SessionError('automatic handoff requires judgment and high effort; remove or raise --thinking')
 
                 def _verify_candidate_mode(tp, tm):
                     return self.mode_plan(source, requested_mode, target_provider=tp)
 
                 route_eval = ade_lifecycle.evaluate_handoff_route(
-                    profile,
+                    admitted_scope,
                     cwd=cwd,
                     lead_id=requester,
                     current_provider=source.get('Provider'),
                     current_model=source.get('Model'),
                     current_thinking=source.get('Thinking'),
                     role=effective_role,
+                    require_judgment=require_judgment,
                     runner=self.runner,
                     env=self.env,
                     mode_verifier=_verify_candidate_mode,
@@ -2273,6 +2345,10 @@ class Service:
                 launch_source = {**source, 'Provider': sel['provider'], 'Model': sel['model']}
                 lifecycle_routing = {
                     'work_profile': profile,
+                    'scope_profile': admitted_scope,
+                    'attested_scope_profile': scope_profile,
+                    'judgment_floor': require_judgment,
+                    'protected_brief': protected_brief,
                     'reason': route_eval['reason'],
                     'selected': sel,
                     'stepped_down_cost': bool(route_eval.get('stepped_down_cost')),
@@ -2292,6 +2368,7 @@ class Service:
                     else:
                         auto_route = self.auto_route_scarce(
                             source, source_quota['pool'], requested_mode, cwd, role=effective_role,
+                            require_judgment=lead_floor,
                         )
                         if auto_route is None:
                             role_note = f' (role {effective_role} pool policy enforced)' if effective_role else ''
@@ -2347,6 +2424,7 @@ class Service:
                             current_model=source.get('Model'),
                             current_thinking=source.get('Thinking'),
                             role=effective_role,
+                            require_judgment=lead_floor,
                             runner=self.runner,
                             env=self.env,
                             mode_verifier=_verify_stepdown_mode,
@@ -2367,6 +2445,8 @@ class Service:
                         launch_source = {**source, 'Provider': sel['provider'], 'Model': sel['model']}
                         lifecycle_routing = {
                             'work_profile': 'coordination',
+                            'scope_profile': 'coordination',
+                            'judgment_floor': lead_floor,
                             'reason': f'frontier-model-stepdown ({source.get("Model")}): {route_eval["reason"]}',
                             'selected': sel,
                             'stepped_down_cost': True,
@@ -2406,6 +2486,11 @@ class Service:
                 venice_approved = True
                 if v_detail != 'not-venice':
                     self.progress(f'venice guard: {v_detail}')
+            if (
+                auto_route is not None and lead_floor and explicit_thinking is not None
+                and explicit_thinking.lower() not in ade_lifecycle.JUDGMENT_EFFORTS
+            ):
+                raise SessionError('automatic handoff requires judgment and high effort; remove or raise --thinking')
             thinking = (
                 explicit_thinking
                 or (route.get('thinking') if route else None)
@@ -2419,6 +2504,8 @@ class Service:
                     with contextlib.suppress(SessionError):
                         thinking = thinking_ident(inherited)
             identity = self.plan_identity(source, predecessor, explicit_title, explicit_role, retry_title=retry_title)
+            if project_lead:
+                identity['project_lead'] = True
             if isinstance(identity.get('labels'), dict):
                 identity['labels'].pop('ade.coord.role', None)
                 pred_live_labels = self._merged_labels(predecessor, source)
@@ -2431,8 +2518,9 @@ class Service:
                 raise SessionError(
                     f'window exception {window_exc["id"]} sets a Claude Code environment variable; the successor '
                     f'provider is {launch_source["Provider"]!r}: nothing created (omit --window-exception or keep Claude)')
-            chk_cap = 8 * 1024 * 1024 if enrolled_role is not None else 1024 * 1024
-            preserved, sha = self.checkpoint(checkpoint, token=token, max_bytes=chk_cap)
+            preserved, sha = self.checkpoint(
+                checkpoint, token=token, max_bytes=chk_cap, expected_sha=classified_checkpoint_sha,
+            )
             head_sha = self.git_head(cwd)
             fleet_migration = None
             fleet_transfer = None
@@ -2728,13 +2816,25 @@ class Service:
                     )
             else:
                 goal_note = ''
+            scope_note = ''
+            if lifecycle_routing is not None:
+                if scope_profile is not None:
+                    scope_note = (
+                        f'Read the whole checkpoint against the declared scope profile {scope_profile}. '
+                        'Include scope_profile in your acknowledgement only after you verify that scope. '
+                    )
+                scope_note += (
+                    'Before any work expands beyond the routed scope, run '
+                    f'{common} check-scope {record_arg} --work-profile PROFILE with the new profile. '
+                    'If it reports that an upgrade is required, get an eligible route before expanded work. '
+                )
             prompt = (
                 f'Self-handoff {token}. {mode_instruction}'
                 f'Read checkpoint {prompt_checkpoint}. Transaction {prompt_record}. Do not write project files yet.{wt_note}{goal_note} '
                 f'Write your own nonsecret JSON acknowledgement at {prompt_ack_path} '
                 'containing token, checkpoint_sha256, head and next_action; head must equal the '
                 'transaction record\'s head, which is null (JSON null) when the cwd is not a git repository. Read and confirm the '
-                f'checkpoint and scope yourself, then run {common} accept {record_arg} {ack_arg}. '
+                f'checkpoint and scope yourself. {scope_note}Then run {common} accept {record_arg} {ack_arg}. '
                 'If creation receipt is not yet saved, wait and retry accept only. '
                 f'After acknowledgement, run {common} finish {record_arg}: it waits (bounded; by default until the predecessor '
                 f'has stayed idle for 45 s, at most 25 min) while the predecessor finishes, so run it once and let it wait: start it in the background or with a tool '
@@ -3283,6 +3383,12 @@ class Service:
                 raise SessionError('ack must attest token, checkpoint digest, HEAD and next action')
             safe_ack = {k: ack[k] for k in ('token', 'checkpoint_sha256', 'head', 'next_action')}
             safe_ack['agent_id'] = record['successor']
+            routing = record.get('lifecycle_routing')
+            attested_scope = routing.get('attested_scope_profile') if isinstance(routing, dict) else None
+            if attested_scope is not None:
+                if ack.get('scope_profile') != attested_scope:
+                    raise SessionError('ack must attest the whole-checkpoint scope_profile; preserve predecessor')
+                safe_ack['scope_profile'] = attested_scope
             if record.get('ack') and record['ack'] != safe_ack:
                 raise SessionError('conflicting acknowledgement; preserve existing receipt')
             if record['status'] not in ('awaiting-ack', 'acknowledged', 'ack-pending-turn'):
@@ -5476,6 +5582,7 @@ class Service:
                 cwd=cwd_eff,
                 lead_id=actor_id,
                 role=role,
+                require_judgment=structured_project_lead(source, src_labels, chain_id) if isinstance(source, dict) else False,
                 route_planner=route_planner,
                 mode_verifier=mode_verifier,
                 quota_snapshot=quota_snapshot,
@@ -5491,6 +5598,49 @@ class Service:
             log_path = ade_lifecycle.record_lifecycle_decision(self.state, decision)
             decision['decision_log'] = str(log_path)
         return decision
+
+    def check_scope(self, path, work_profile):
+        """Read back the current successor against its durable automatic handoff route."""
+        import ade_lifecycle
+
+        profiles = ade_lifecycle.VALID_WORK_PROFILES
+        if work_profile not in profiles:
+            raise SessionError(f'unsupported work profile: {work_profile!r}')
+        record = self.status(path)
+        if record.get('kind') != 'handoff' or self.actor() != record.get('successor'):
+            raise SessionError('only the recorded successor may check this handoff scope')
+        routing = record.get('lifecycle_routing')
+        result = {'status': 'scope-unverified', 'work_profile': work_profile}
+        if not isinstance(routing, dict):
+            return {**result, 'reason': 'automatic-route-evidence-unavailable'}
+        admitted = routing.get('scope_profile', routing.get('work_profile'))
+        selected = routing.get('selected')
+        if admitted not in profiles or not isinstance(selected, dict) or not isinstance(selected.get('kind'), str):
+            return {**result, 'reason': 'automatic-route-evidence-invalid'}
+        row = self.verify_successor(record, post_accept=True)
+        same_model = row.get('Model') in (
+            record['model'], resolve_model_alias(record['provider'], record['model']),
+        )
+        effort = row.get('Thinking')
+        modeless = effort in (None, '', '-') and record.get('thinking') is None
+        high_effort = isinstance(effort, str) and effort.lower() in ade_lifecycle.JUDGMENT_EFFORTS
+        verified_judgment = (
+            same_model and selected['kind'] == 'judgment' and (high_effort or modeless)
+        )
+        result.update(admitted_scope_profile=admitted, route_kind=selected['kind'])
+        if work_profile == 'done' or verified_judgment or (
+            same_model and profiles.index(work_profile) <= profiles.index(admitted)
+            and work_profile not in ade_lifecycle.JUDGMENT_PROFILES
+            and routing.get('judgment_floor') is not True
+        ):
+            return {**result, 'status': 'scope-ok'}
+        next_scope = max((admitted, work_profile), key=profiles.index)
+        return {
+            **result,
+            'status': 'scope-upgrade-required',
+            'reason': 'work-profile-exceeds-verified-route',
+            'recommended_handoff_args': ['--work-profile', work_profile, '--scope-profile', next_scope, '--quiesced'],
+        }
 
     def status(self, path):
         if path.parent.resolve() != self.state or not re.fullmatch(
