@@ -1,17 +1,20 @@
 # S9 cloud agents ↔ Paseo: updated plan & architecture
 
-Snapshot **2026-12-06** (initial paper slice 2026-11-10; **unpaused by operator
+Snapshot **2026-12-10** (initial paper slice 2026-11-10; **unpaused by operator
 ruling on 2026-12-06** after a Gemini 4 Carbon frontier architecture/security
-consult and a 4-item `/steps` decision walk).
+consult and a 4-item `/steps` decision walk; live `vps-hub` cutover on
+`cloud-nats.fiefd.com` and bounded Phase-1 vendor probes completed 2026-12-10).
 
 Authority for product intent remains [`docs/setup-plan.md`](setup-plan.md)
 **§ S9** ("Cloud agents talk to Paseo agents, and Paseo agents run them") plus
 implementation contract **§8** ("S9 signing prerequisite"), amended by the
-2026-12-06 operator decisions below.
+2026-12-06 and 2026-12-10 operator decisions below.
 
-**Status:** **Unpaused — Phase 0 shipped (item-24 signing core, schemas,
-fixtures, and CLIs); Phases 1–3 ready for staged build.** No `vps-hub` live
-config, cloud routing row, or daemon pairing is deployed yet.
+**Status:** **Phases 0–3 code/infra shipped and `wss://cloud-nats.fiefd.com:443`
+live on `vps-hub` (`site-djbclark` `597cd66`, Let's Encrypt TLS 1.3 via
+Cloudflare DNS-01, `ade-cloud-client ping` verified 2026-12-10).** Cloud
+dispatch remains explicit/opt-in (no automatic `route_agent.py plan` waves; no
+S9.4b in-container Paseo daemon pairing).
 
 ## A. Operator unpause decisions (2026-12-06 `/steps`)
 
@@ -135,20 +138,25 @@ explicitly funded and accepted.
 - `bin/ade_sign.py` + `bin/ade-sign-message`, `bin/ade-verify-message`, `bin/ade-sign-approval`, `bin/ade-check-approval`, `bin/ade-sign-keys`.
 - `config/schemas/signed-agent-message.v1.schema.json`, `config/schemas/operator-approval.v1.schema.json`, `tests/fixtures/item24/`, `tests/test_ade_sign.py`, `lib/ade-sign/test/ade_sign.test.js`.
 
-### Phase 1 — Vendor probes, outbound launchers, `--profile cloud` & Tier-2 signed fallback (`djbclark-ade` + `peer-link`)
-1. Run bounded probes **P1-1 through P1-10** and record dated outcomes here.
-2. Extend `bin/cursor-cloud` (`stop`/`archive`/`delete`); add `antigravity-remote` / `claude-cloud` / `codex-cloud` / `grok-cloud` / `cline-cloud` wrappers only for verified verbs (keeping `clinepass` repo-scoped to `techno-euphora`; Google Jules retired 2026-11-11 / sunset 2026-12-31).
-3. Add `--signed` item-24 support + NATS seed secret patterns (`S[UAONCX][A-Z2-7]{56}`, `BEGIN NATS USER JWT`) to `bin/ade-cloud-relay` and `bin/ade-template-check`; wire `bin/ade-browser-task` (S7) to `peer-link` with item-24 signing.
-4. **Shipped:** `just install --profile cloud` ([`bin/ade-cloud-profile`](../bin/ade-cloud-profile): `plan`, `install`, `verify`; `--dry-run` default, `--yes` writes into `--target` default `~/.local/share/ade-cloud`). Installs `AGENTS.md` (with atomic relative symlink `CLAUDE.md -> AGENTS.md`), read-only policy docs, `bin/ade-template-check`, `bin/ade-cloud-relay` plus its gh-shim runtime closure (`libexec/agent-bin/gh`, `bin/ade-gh-guard`, `bin/adversary_marker.py`, `claude/hooks/adversary_marker_gate.py`), the 11 cloud-safe canonical skills (each with a regular `SKILL.md`), and key-less Phase-0 `ade-sign-*` tools (`--require-signing` enforces presence); fails closed via `dir_fd` `O_NOFOLLOW` preflight against symlinks, secret patterns, `.env`/`.env.*` files, operator approval tools, scheduled jobs, system installs, and Paseo daemon pairing.
+### Phase 1 — Vendor probes, outbound launchers, `--profile cloud` & Tier-2 signed fallback (**SHIPPED 2026-12-06..2026-12-10**)
+1. **Shipped (PRs #1357, #1359, #1361, #1394):** extended `bin/cursor-cloud` (`stop`/`archive`/`delete`), wired `bin/ade-browser-task` (S7) to `peer-link` + item-24 signing, added `--signed` item-24 support + NATS seed/JWT secret guards (`S[UAONCX][A-Z2-7]{56}`, `BEGIN NATS USER JWT`) to `bin/ade-cloud-relay` and `bin/ade-template-check`, and shipped `just install --profile cloud` ([`bin/ade-cloud-profile`](../bin/ade-cloud-profile): `plan`, `install`, `verify`; `--dry-run` default, `--yes` writes into `--target` default `~/.local/share/ade-cloud`, failing closed via `dir_fd` `O_NOFOLLOW` preflight against symlinks, secret patterns, `.env`/`.env.*` files, operator approval tools, scheduled jobs, system installs, and Paseo daemon pairing).
+2. **Bounded live probes completed 2026-12-10** against `wss://cloud-nats.fiefd.com:443` (`ade-cloud-vps-hub`, Let's Encrypt TLS 1.3; TLS 1.2 rejected with alert 70; `WEBSOCKET`-only JWT verified rejecting tailnet TCP `100.82.208.87:4223` with `Authorization Violation`):
 
-### Phase 2 — `vps-hub` `ade-nats-cloud` edge broker & real-time WSS data plane (`site-public-djbclark` + `djbclark-ade`)
-1. **`site-public-djbclark` (separate repo approval + Forgejo CI VM test + `master -> deploy-vps-hub`):** register `91.90.82.78:443` and `100.82.208.87:4223` in `registry/ports.yml`; add `nixos/modules/ade-nats-cloud.nix`, `nixos/vps-hub/ade-nats-cloud.nix`, and `nixos/tests/ade-nats-cloud.nix` (DNS-01 ACME TLS 1.3, explicit public IPv4/IPv6 bind, `iptables` `connlimit`/`hashlimit`, `fail2ban`, `allowed_connection_types` separation).
-2. **`djbclark-ade`:** add `bin/ade-cloud-creds` (`mint`/`revoke` using `sudo-secretspec` `ADE_NATS_CLOUD_ACCOUNT_SIGNING_SEED`), `lib/ade-cloud/` + `bin/ade-cloud-client` (Node 22 `wsconnect` + `jwtAuthenticator` + `HTTPS_PROXY` `CONNECT` tunnel; ephemeral Ed25519 keypair + `/dev/shm/ade-cloud` state + launch-credential auth paired with a domain-separated Ed25519 proof-of-possession signature over `(session_id, challenge, pubkey)`), and Mac-side `bin/ade-cloud-intake` + `bin/ade-cloud-inbox` diode.
+| Vendor | CLI / Surface Tested (2026-12-10) | Launch & Lifecycle | Runtime & Egress Result | Routing Implication |
+|---|---|---|---|---|
+| **Cursor Cloud** | `bin/cursor-cloud` (`cursor:auto`, `chargedCents: 0`) | `launch` (`autoCreatePR: false`), `status`, `run`, `usage`, `archive`, `delete --yes` all passed (`rc=0`, 47.1s, zero remote branch pushed). | Node `v22.24.0` (OpenSSL `3.5.10`), no proxy (`HTTPS_PROXY` unset), `.cursor/environment.json` absent. Direct TLS 1.3 `wss://cloud-nats.fiefd.com:443` **succeeded in ~374 ms**, receiving NATS `INFO` (`server_name: ade-cloud-vps-hub`). | **Tier-1 WSS ready now** with zero proxy configuration. |
+| **OpenAI Codex Cloud** | `codex-cli 0.175.0` (`codex exec --cloud`, `openai:codex`) | `codex cloud` subcommand removed (`rc=2`); headless `codex exec --cloud` (and `--env <ENV_ID>`) launched cleanly and completed in 54s. | Node `v24.22.3`; `HTTPS_PROXY` (`proxy`) and `SSL_CERT_FILE` set. Default environment rejected `wss://cloud-nats.fiefd.com:443` (`curl exit 56`, no NATS `INFO`). | Use a saved `--env <ENV_ID>` allowlisting `cloud-nats.fiefd.com` for Tier-1 WSS, else Tier-2 GitHub (`ade-cloud-relay --signed`). |
+| **Anthropic Claude Code Cloud** | `claude 2.1.340` (`claude --cloud`) | `claude -p --cloud` rejected: creating a new cloud session is interactive-only; messaging an existing session IS headless via `claude -p "msg" --cloud <session-id>`. | Interactive onboarding required before first unattended profile launch on `~/.claude-accounts/pro`; allowlisted `claude.ai/code` `--environment` needed for `wss://cloud-nats.fiefd.com:443`. | Use interactive/web creation + headless `-p --cloud <session-id>` follow-ups; allowlisted env for WSS, else Tier-2 GitHub. |
+| **Google Antigravity Remote** | `agy 1.5.24` (`agy --remote-agent`) | `agy --remote-agent -p` exited `2`: `--remote-agent does not support --print yet`. | Interactive-only (`-i`/`-c`/`--conversation`/`--project`); outbound `wss://cloud-nats.fiefd.com:443` from the remote Linux VM remains to be verified inside an interactive session or once `--print` lands. | Interactive-only today (no headless CLI wrapper yet). |
+| **Grok Build 2.0 & Cline Cloud** | Doc-only (per 2026-12-06 operator ruling) | Not live-probed in this pass. | Preserved as planned probe rows; `clinepass` stays strictly `techno-euphora`-scoped. | Explicit opt-in future probes only. |
 
-### Phase 3 — Route ladder integration, observability & explicit non-goals (`djbclark-ade`)
-1. Update [`docs/orchestration-practices.md`](orchestration-practices.md) §5a.10 route ladder to place **Signed Cloud Inbox (`ade-cloud-inbox` over NATS WSS)** as Rung 3a ahead of GitHub comment relay (`ade-cloud-relay --signed`, Rung 3b).
-2. Integrate cloud wait states with [`docs/wait-kinds.md`](wait-kinds.md) and [`bin/ade-selfeval`](../bin/ade-selfeval).
-3. Keep cloud dispatch explicit/opt-in (outside automatic `route_agent.py plan` waves) until `calibrate` evidence exists; keep **S9.4b (in-container Paseo daemon pairing)** off by default.
+### Phase 2 — `vps-hub` `ade-nats-cloud` edge broker & real-time WSS data plane (**SHIPPED 2026-12-06..2026-12-10**)
+1. **`site-public-djbclark` (`site-djbclark#357` + live cutover `597cd66` on `deploy-vps-hub`, 2026-12-10):** registered `91.90.82.78:443`, `100.82.208.87:4223`, and `127.0.0.1:8223` in `registry/ports.yml`; shipped `nixos/modules/ade-nats-cloud.nix`, `nixos/vps-hub/ade-nats-cloud.nix`, and `nixos/tests/ade-nats-cloud.nix`; moved `fiefd.com` DNS to Cloudflare (`cloud-nats.fiefd.com -> 91.90.82.78`, apex/`www` reserved), staged Mac-only signing seeds in `sudo-secretspec` and public-only JWT bundle + ACME token in `/etc/credstore/` on `vps-hub`, and verified live Let's Encrypt TLS 1.3 + `ade-cloud-client ping` (`ade-cloud-vps-hub`).
+2. **`djbclark-ade` (PRs #1375, #1395):** shipped `bin/ade-cloud-creds` (`init-hierarchy`/`mint`/`verify`/`revoke`), zero-dep Node `>=22.13` WSS/TCP client (`lib/ade-cloud/client-cli.js` + `bin/ade-cloud-client`), ACID intake diode (`bin/ade_cloud_intake.py`), and fenced inbox (`bin/ade_cloud_inbox.py`). Deferred non-blocking follow-up from PR #1395 (`4830989187`): unifying `cloud-inbox/inbox.db` and `ade_sign.py`'s default replay DB if cross-transport replay dedup is ever required.
+
+### Phase 3 — Route ladder integration, observability & explicit non-goals (**SHIPPED 2026-12-07**)
+1. **Shipped (PR #1397):** updated [`docs/orchestration-practices.md`](orchestration-practices.md) §5a.10 route ladder to place **Signed Cloud Inbox (`ade-cloud-inbox` over NATS WSS)** as Rung 3a ahead of GitHub comment relay (`ade-cloud-relay --signed`, Rung 3b), integrated cloud wait states with [`docs/wait-kinds.md`](wait-kinds.md), and added the cloud inbox detector to [`bin/ade-selfeval`](../bin/ade-selfeval).
+2. Keep cloud dispatch explicit/opt-in (outside automatic `route_agent.py plan` waves) until `calibrate` evidence exists; keep **S9.4b (in-container Paseo daemon pairing)** off by default.
 
 ## F. Pointers
 
