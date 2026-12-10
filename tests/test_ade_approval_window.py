@@ -518,9 +518,46 @@ def test_wire_plain_json_answer():
     FakeHttp(respond=lambda m: sse({"jsonrpc": "2.0", "id": m["id"], "result": {"structuredContent": {"permissions": "x"}}})),
     FakeHttp(respond=lambda m: sse({"jsonrpc": "2.0", "id": m["id"], "result": {"structuredContent": {"permissions": [{"agentId": "a"}]}}})),
 ])
-def test_wire_bad_answers_raise(http):
+def test_wire_bad_answers_raise(http, monkeypatch):
+    monkeypatch.setattr(W._paseo_client, "read_local_auth", lambda **kwargs: None)
     with pytest.raises(W.DaemonError):
         W.McpDaemon(opener=http).list_pending()
+
+
+@pytest.mark.parametrize("operation", ["list", "allow"])
+def test_wire_falls_back_to_websocket_on_local_credential_401(monkeypatch, operation):
+    client = W._paseo_client
+    monkeypatch.setattr(client, "read_local_auth", lambda **kwargs: ("localCredential", "fixture"))
+    websocket_calls = []
+
+    class FakeWebSocket:
+        def __init__(self, url, *, timeout, auth, ws_factory, max_message_bytes):
+            assert url == "ws://127.0.0.1:7263/ws"
+            assert auth == ("localCredential", "fixture")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def list_pending_permissions(self, *, timeout):
+            websocket_calls.append("list")
+            return real_shape_payload()["permissions"]
+
+        def respond_to_permission(self, agent_id, request_id, response, *, timeout):
+            websocket_calls.append((agent_id, request_id, response))
+
+    monkeypatch.setattr(client, "WsClient", FakeWebSocket)
+    http = FakeHttp(status=401)
+    daemon = W.McpDaemon(opener=http)
+    if operation == "list":
+        assert [r.name for r in daemon.list_pending()] == ["AskUserQuestion", "Bash"]
+        assert websocket_calls == ["list"]
+    else:
+        daemon.allow(AGENT, "permission-1")
+        assert websocket_calls == [(AGENT, "permission-1", {"behavior": "allow"})]
+    assert len(http.calls) == 1
 
 
 def test_wire_connection_error_and_unconfirmed_allow():
