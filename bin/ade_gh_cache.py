@@ -778,11 +778,12 @@ def classify_gh_rest_risk(argv: list[str]) -> str:
     """Classify a `gh` command's REST-core quota risk for `bin/ade-gh-guard`.
 
     Returns one of:
-      - `"poll_watch"`: blocking REST polling loop (`gh pr checks --watch`, `gh run watch`)
+      - `"poll_watch"`: blocking REST polling loop (`gh run watch`)
       - `"conditional_read"`: GET `gh api` with `If-None-Match` (0 quota on HTTP 304)
-      - `"rest_read"`: read-only REST-core-heavy command (`gh pr checks`, `gh run list|view|download`,
+      - `"rest_read"`: read-only REST-core-heavy command (`gh run list|view|download`,
         `gh release list|view`, non-GraphQL/non-`rate_limit` unconditional GET `gh api`)
-      - `"safe"`: GraphQL, `rate_limit`, `gh event`, `gh auth`, `--help`, writes/mutations, or unknown
+      - `"safe"`: GraphQL (including `gh pr checks` / `gh pr checks --watch`, which call GraphQL
+        `populateStatusChecks`), `rate_limit`, `gh event`, `gh auth`, `--help`, writes/mutations, or unknown
     """
     if not argv:
         return "safe"
@@ -827,12 +828,10 @@ def classify_gh_rest_risk(argv: list[str]) -> str:
         return "safe"
 
     if group == "pr" and sub == "checks":
-        for tok in argv[group_idx + 1 :]:
-            if tok == "--":
-                break
-            if tok in ("-w", "--watch") or tok.lower() == "--watch=true":
-                return "poll_watch"
-        return "rest_read"
+        # `gh pr checks` (including `--watch`) queries GraphQL (`populateStatusChecks`), not REST core;
+        # excluding it from REST-core shedding keeps CI inspection and ade-merge-ready's >=100-entry
+        # fallback working when REST core is low but GraphQL quota is healthy.
+        return "safe"
 
     if group == "run":
         if sub == "watch":

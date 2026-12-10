@@ -533,11 +533,11 @@ def test_ade_fork_sync_discover_uses_etag_and_enforces_20pct_reserve(tmp_path):
 
 
 def test_classify_gh_rest_risk_and_gh_guard_quota_shedding(tmp_path, capsys):
-    assert gh_cache.classify_gh_rest_risk(["pr", "checks", "1443", "--watch"]) == "poll_watch"
-    assert gh_cache.classify_gh_rest_risk(["pr", "-R", "frdminc/djbclark-ade", "checks", "1443", "--watch=true"]) == "poll_watch"
+    assert gh_cache.classify_gh_rest_risk(["pr", "checks", "1443", "--watch"]) == "safe"
+    assert gh_cache.classify_gh_rest_risk(["pr", "-R", "frdminc/djbclark-ade", "checks", "1443", "--watch=true"]) == "safe"
     assert gh_cache.classify_gh_rest_risk(["run", "watch", "12345"]) == "poll_watch"
     assert gh_cache.classify_gh_rest_risk(["run", "-R", "frdminc/paseo", "watch", "12345"]) == "poll_watch"
-    assert gh_cache.classify_gh_rest_risk(["pr", "checks", "1443"]) == "rest_read"
+    assert gh_cache.classify_gh_rest_risk(["pr", "checks", "1443"]) == "safe"
     assert gh_cache.classify_gh_rest_risk(["run", "list", "--limit", "5"]) == "rest_read"
     assert gh_cache.classify_gh_rest_risk(["run", "--repo", "frdminc/paseo", "list"]) == "rest_read"
     assert gh_cache.classify_gh_rest_risk(["api", "repos/frdminc/djbclark-ade/pulls"]) == "rest_read"
@@ -572,9 +572,11 @@ def test_classify_gh_rest_risk_and_gh_guard_quota_shedding(tmp_path, capsys):
     assert guard._check_rest_quota(["run", "list"], env) is None
     assert "WARNING" in capsys.readouterr().err
 
-    assert guard._check_rest_quota(["pr", "checks", "1443", "--watch"], env) == guard.EXIT_REFUSED
+    assert guard._check_rest_quota(["run", "watch", "12345"], env) == guard.EXIT_REFUSED
     assert "gh-pr-wait" in capsys.readouterr().err
 
+    assert guard._check_rest_quota(["pr", "checks", "1443", "--watch"], env) is None
+    assert guard._check_rest_quota(["pr", "checks", "1443"], env) is None
     assert guard._check_rest_quota(["api", "graphql", "-f", "query={viewer{login}}"], env) is None
     assert capsys.readouterr().err == ""
 
@@ -602,7 +604,7 @@ def test_classify_gh_rest_risk_and_gh_guard_quota_shedding(tmp_path, capsys):
 
     # Alternate host (--hostname or -R HOST/OWNER/REPO) is NOT affected by github.com core reserve (L4).
     assert guard._check_rest_quota(["api", "--hostname", "forgejo.mit.edu", "repos/a/b"], env) is None
-    assert guard._check_rest_quota(["pr", "checks", "-R", "forgejo.mit.edu/a/b", "1"], env) is None
+    assert guard._check_rest_quota(["run", "list", "-R", "forgejo.mit.edu/a/b"], env) is None
     assert capsys.readouterr().err == ""
 
 
