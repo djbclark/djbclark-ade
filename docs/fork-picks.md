@@ -129,7 +129,7 @@ reports; dropping an entry is `mark ID --status dropped|upstreamed` in a worktre
 | Code | Meaning |
 |---|---|
 | 0 | ok (apply: all applied or already present; check-upstream: no candidates) |
-| 1 | refused: a precondition failed (dirty or primary workspace, primary-checkout registry); nothing changed |
+| 1 | refused: a precondition failed (dirty or unclaimed primary workspace, unclaimed primary-checkout registry); nothing changed |
 | 2 | error: invalid registry, bad usage, fetch or tool failure, timeout; check-upstream with any check error (its JSON still lists candidates) |
 | 3 | apply stopped: a conflict (aborted, tree clean) or `head-moved` |
 | 4 | check-upstream found drop candidates |

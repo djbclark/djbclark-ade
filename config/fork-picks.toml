@@ -70,7 +70,7 @@ status = "carried"
 trial_required = false
 upstream = "https://github.com/getpaseo/paseo/pull/11500"
 order = 24
-notes = "The fork 12 restoration records this original source SHA. The maintained Shift-drag branch rebased it as 208587096 with equivalent behavior and changed patch context. Draft upstream PR https://github.com/getpaseo/paseo/pull/11500 (Discussion #10542)."
+notes = "The fork 12 restoration records this original source SHA. The maintained Shift-drag branch rebased it as 208587096 (and 2026-12-10 onto upstream/main 4f65e6b3c as d1d49bf8b) with equivalent behavior and changed patch context. Draft upstream PR https://github.com/getpaseo/paseo/pull/11500 (Discussion #10542)."
 
 [[pick]]
 id = "paseo-shift-drag-copy"
@@ -78,7 +78,7 @@ component = "paseo"
 repo = "frdminc/paseo"
 branch = "feat/shift-drag-copy"
 expected_head = "fdae39139d30c169872a987a8814988241de0b81"
-exclude = ["2085870963f8de732d7233ad0b42034b18d9142e"]
+exclude = ["d1d49bf8b90c1e5fd28cfb6960998080370a2a3e"]
 intent = "Shift-drag copy"
 target = "desktop-build-12"
 status = "carried"

@@ -309,7 +309,7 @@ def test_shipped_registry_is_valid():
     assert shift_base["targets"] == shift_followups["targets"]
     assert shift_base["order"] < shift_followups["order"]
     assert shift_followups["expected_head"] == "fdae39139d30c169872a987a8814988241de0b81"
-    assert shift_followups["exclude"] == ["2085870963f8de732d7233ad0b42034b18d9142e"]
+    assert shift_followups["exclude"] == ["d1d49bf8b90c1e5fd28cfb6960998080370a2a3e"]
     ask = by_id["paseo-pi-ask-user-question-scope"]
     assert ask["branch"] == "fix/pi-ask-question-scope-6640"
     assert ask["expected_head"] == "d565c67bc5bbada240f043fd3391a776a083dba8"
@@ -1328,7 +1328,7 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
     state_dir.mkdir()
     monkeypatch.setenv("ADE_STATE_DIR", str(state_dir))
 
-    def _write_claim(cid: str, target_path: Path, state: str = "active") -> None:
+    def _write_claim(cid: str, target_path: Path, state: object = "active", expires_at: str = "2099-01-01T00:00:00Z") -> None:
         ade_claims.write_claim({
             "schema_version": 1,
             "id": cid,
@@ -1337,7 +1337,7 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
             "base_sha": GOOD_SHA,
             "state": state,
             "created_at": "2026-12-10T22:00:00Z",
-            "expires_at": "2099-01-01T00:00:00Z",
+            "expires_at": expires_at,
             "owner": {"agent": "owner-1"},
         })
 
@@ -1354,7 +1354,21 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
     assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
     assert "primary checkout" in capsys.readouterr().err
 
-    # 3. An active claim matching the CoW pasture's exact root allows apply
+    # 3. Expired or corrupt-timestamp/corrupt-state claims fail closed
+    _write_claim("expired-claim", world["primary"], expires_at="2020-01-01T00:00:00Z")
+    (world["primary"] / ".git" / "ade-claim").write_text("expired-claim\n", encoding="utf-8")
+    assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
+    assert "primary checkout" in capsys.readouterr().err
+    _write_claim("corrupt-exp-claim", world["primary"], expires_at="not-a-timestamp")
+    (world["primary"] / ".git" / "ade-claim").write_text("corrupt-exp-claim\n", encoding="utf-8")
+    assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
+    assert "primary checkout" in capsys.readouterr().err
+    _write_claim("corrupt-state-claim", world["primary"], state=123)
+    (world["primary"] / ".git" / "ade-claim").write_text("corrupt-state-claim\n", encoding="utf-8")
+    assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
+    assert "primary checkout" in capsys.readouterr().err
+
+    # 4. An active claim matching the CoW pasture's exact root allows apply
     _write_claim("pasture-claim", world["primary"])
     (world["primary"] / ".git" / "ade-claim").write_text("pasture-claim\n", encoding="utf-8")
     code, report = fp.do_apply(path, FORKS, "desktop-build-2", world["primary"], dry_run=True)
@@ -1364,8 +1378,11 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
     assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
     assert "primary checkout" in capsys.readouterr().err
 
-    # 4. Same for mark in a claimed CoW pasture vs unclaimed primary checkout
-    reg = reg_worktree["primary"] / "reg.toml"
+    # 5. Same for mark in a claimed CoW pasture (including nested config/subdir) vs unclaimed primary checkout
+    nested = reg_worktree["primary"] / "config"
+    nested.mkdir()
+    reg = nested / "fork-picks.toml"
+    reg.write_text((reg_worktree["primary"] / "reg.toml").read_text(encoding="utf-8"), encoding="utf-8")
     assert run_main(reg, "mark", "first", "--status", "dropped") == 1
     assert "primary checkout" in capsys.readouterr().err
     _write_claim("reg-claim", reg_worktree["primary"])

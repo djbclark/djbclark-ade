@@ -17,8 +17,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "forks.toml"
-IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
 
 
 def _valid_channel(value: object) -> bool:
@@ -28,13 +28,16 @@ def _valid_channel(value: object) -> bool:
         return True
     if value.startswith("branch:"):
         branch = value.removeprefix("branch:")
-        return (
-            bool(TAG_PREFIX.fullmatch(branch))
-            and not branch.endswith("/")
-            and not branch.endswith(".lock")
-            and ".." not in branch
-            and "//" not in branch
-        )
+        if (
+            not TAG_PREFIX.fullmatch(branch)
+            or branch.endswith("/")
+            or branch.endswith(".")
+            or ".." in branch
+            or "//" in branch
+        ):
+            return False
+        parts = branch.split("/")
+        return all(part and not part.startswith(".") and not part.endswith(".lock") for part in parts)
     return False
 STRATEGIES = {"merge", "patch-queue", "master-snapshot"}
 FIELDS = {

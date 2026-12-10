@@ -22,6 +22,7 @@ import sys
 import tempfile
 import tomllib
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -306,7 +307,7 @@ IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", 
 
 
 def _has_active_workspace_claim(path: Path) -> bool:
-    """True when `path` sits inside a git workspace with an active, unexpired ade_claims record for its root."""
+    """True when `path` sits inside a git workspace with a valid, active, unexpired ade_claims record for its root."""
     try:
         if str(HERE) not in sys.path:
             sys.path.insert(0, str(HERE))
@@ -315,8 +316,28 @@ def _has_active_workspace_claim(path: Path) -> bool:
         ws = ade_claims.find_workspace(path)
         if ws is None:
             return False
-        return ade_claims.find_claim(ws, active_only=True) is not None
-    except Exception:  # noqa: BLE001 - fail closed if claims state is unreadable
+        claim = ade_claims.find_claim(ws, active_only=True)
+        if not isinstance(claim, dict):
+            return False
+        # Strict allow-gate validation: verify raw on-disk claim explicitly has state=="active"
+        # and a parseable future UTC expires_at (avoiding ade_claims._sanitize's deny-guard defaults).
+        cid = claim.get("id")
+        if not isinstance(cid, str) or not ade_claims.valid_id(cid):
+            return False
+        raw = json.loads(ade_claims.claim_file(cid).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("state") != "active":
+            return False
+        expires = raw.get("expires_at")
+        if not isinstance(expires, str) or not expires.strip():
+            return False
+        norm = expires.strip()
+        if norm.endswith("Z"):
+            norm = norm[:-1] + "+00:00"
+        exp_dt = datetime.fromisoformat(norm)
+        if exp_dt.tzinfo is None or exp_dt.utcoffset() is None:
+            return False
+        return exp_dt.astimezone(timezone.utc) > datetime.now(timezone.utc)
+    except Exception:  # noqa: BLE001 - fail closed if claims state is unreadable or malformed
         return False
 
 
@@ -748,14 +769,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--status", default=None,
                    help="queued, carried, landed, landed:N|main, upstreamed, dropped or all")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("apply", help="cherry-pick queued and carried entries for a target onto a linked worktree")
+    p = sub.add_parser("apply", help="cherry-pick queued and carried entries for a target onto a linked worktree or claimed CoW pasture")
     p.add_argument("--target", required=True)
     p.add_argument("--workspace", required=True, type=Path)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--include-trial", action="store_true", help="also apply trial_required entries")
     p.add_argument("--include-held", action="store_true", help="also apply entries with a hold reason")
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("mark", help="set an entry's status (edit the registry in a linked worktree)")
+    p = sub.add_parser("mark", help="set an entry's status (edit the registry in a linked worktree or claimed CoW pasture)")
     p.add_argument("id")
     p.add_argument("--status", required=True)
     p.add_argument("--note")
