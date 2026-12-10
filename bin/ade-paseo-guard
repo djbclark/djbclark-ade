@@ -195,6 +195,33 @@ def run(argv: list[str], env=None) -> int:
                 args[idx] = d.target
                 if target_srv:
                     args = rewrite_host_flag(args, str(target_srv), local_server_id=_local_server_id(env))
+            elif d.action == sg.PASS and remote_host is None and not (env.get("PASEO_HOST") or "").strip():
+                # Reversible provider-gated temporary steer workaround (operator ruling 2026-12-10):
+                # fail closed to original `queue` args on any error or ineligibility.
+                try:
+                    behavior = explicit_send_behavior(args)
+                    if behavior in (None, "queue"):
+                        import ade_temp_steer as tsteer  # noqa: PLC0415
+                        enabled, _, _ = tsteer.is_enabled(env=env)
+                        if enabled:
+                            inspect_fn, labels_fn = tsteer.default_inspect_and_labels(paseo_bin=real, env=env)
+                            promote, reason = tsteer.should_promote_to_steer(
+                                target,
+                                inspect_fn=inspect_fn,
+                                labels_fn=labels_fn,
+                                env=env,
+                            )
+                            if promote:
+                                new_args, changed = tsteer.rewrite_send_behavior_to_steer(args)
+                                if changed:
+                                    args = new_args
+                                    print(
+                                        f"ade-paseo-guard: temporary workaround promoted queue->steer "
+                                        f"({reason}) for {target} (disable: bin/ade-temp-steer off)",
+                                        file=sys.stderr,
+                                    )
+                except Exception:  # noqa: BLE001 - fail closed to original queue args
+                    pass
     except Exception as exc:  # noqa: BLE001 - fail closed (exit 4) on send-guard errors (docs/fleet-load-distribution.md §XII.E.3)
         print(f"ade-paseo-guard: {type(exc).__name__}: {exc}; failing closed (nothing was sent)", file=sys.stderr)
         return EXIT_REFUSED
