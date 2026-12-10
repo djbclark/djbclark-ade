@@ -644,7 +644,10 @@ def cached_rest_get(
     if headers:
         record_rate_limit(headers, cache_dir=cache_dir, host=eff_host, env=proc_env, now=ts)
 
-    if status == 304 and cached is not None and cached.get("status") == 200 and isinstance(cached.get("body"), str):
+    is_304 = status == 304 or (
+        status is None and rc != 0 and bool(re.fullmatch(r"gh:\s+HTTP 304(?:\b.*)?", stderr.strip()))
+    )
+    if is_304 and cached is not None and cached.get("status") == 200 and isinstance(cached.get("body"), str):
         new_etag = headers.get("etag") or cached_etag
         if _ETAG_SAFE_RE.fullmatch(new_etag):
             _write_json_atomic(

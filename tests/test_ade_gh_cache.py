@@ -188,6 +188,18 @@ def test_cached_rest_get_etag_304_and_passive_rate_limit(tmp_path):
     assert rl is not None
     assert rl["remaining"] == 4999
 
+    # Real `gh api -i` on HTTP 304 may exit 1 with empty stdout and `gh: HTTP 304` on stderr.
+    r3 = gh_cache.cached_rest_get(
+        "repos/o/r/releases/latest",
+        lambda _argv: (1, "", "gh: HTTP 304\n"),
+        cache_dir=tmp_path,
+        now=now + 120,
+    )
+    assert r3.status == 200
+    assert r3.from_cache is True
+    assert r3.not_modified is True
+    assert r3.body == r1.body
+
 
 def test_cached_rest_get_404_ttl_and_reserve_blocking_and_path_validation(tmp_path):
     now = 1_700_000_000.0

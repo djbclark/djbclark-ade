@@ -1515,11 +1515,11 @@ def _merge_pool(into: dict[str, Any], key: str, entry: dict[str, Any], *, accoun
     if not accounts:
         # the account metadata (`ACCOUNT_FIELDS`) belongs to the quota, not to whichever reading is tighter: a Paseo reading
         # carries none, so a tighter one must not strip the aiuse row's floor, identity and other accounts (PR 1313 review)
-        for field in ACCOUNT_FIELDS:
-            if merged.get(field) is None:
-                kept = (prior if take_new else entry).get(field)
+        for field_name in ACCOUNT_FIELDS:
+            if merged.get(field_name) is None:
+                kept = (prior if take_new else entry).get(field_name)
                 if kept is not None:
-                    merged[field] = kept
+                    merged[field_name] = kept
     into[key] = merged
 
 
