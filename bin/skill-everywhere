@@ -843,6 +843,99 @@ retired_step() {
 }
 retired_step
 
+# Automatically detect and prune dangling symlinks (and retired ADE Grok Bot copies) pointing into
+# any currently present managed skill root when the skill was removed from that root (issue #1454).
+# Runs in `--all` link and `--check --all` modes only (never on named `--check` or `paseo` runs).
+# Safety guards:
+# - Only acts on dangling symlinks (`-L` and `! -e`) whose exact `readlink` target is `<root>/<sname>`
+#   under a root directory that actually exists (`-d $root`) — an absent/unmounted checkout never loses links.
+# - Live symlinks, foreign dangling symlinks, and real directories are never touched.
+# - Names already in `retired_skills` are skipped so `--check --all` emits no duplicate warning.
+dangling_retired_step() {
+  ((paseo_only)) && return 0
+  ((all)) || return 0
+  [[ $mode == link || $mode == check ]] || return 0
+  local r rr rp bin dir l sname tgt dest src_line matched is_listed seen_dirs="|" printed=0
+  local active_root_prefixes=()
+  for r in "$ade_root" "$priv_root" "$site_root" "$handqa_root" "$secretspec_root" "$chrome_root"; do
+    [[ -n $r && -d $r ]] || continue
+    r="${r%/}"
+    active_root_prefixes+=("$r")
+    rr="$(grealpath -- "$r" 2>/dev/null || true)"
+    rr="${rr%/}"
+    [[ -n $rr && $rr != "$r" ]] && active_root_prefixes+=("$rr")
+  done
+  ((${#active_root_prefixes[@]})) || return 0
+  _dangling_retired_header() {
+    if ((!printed)); then
+      echo "== dangling retired skills"
+      printed=1
+    fi
+  }
+  while IFS='|' read -r bin dir; do
+    [[ -z $bin ]] && continue
+    wanted "$bin" || continue
+    if [[ $dir == copy\ * ]]; then
+      ((no_copy)) && continue
+      [[ -d $ade_root ]] || continue
+      dir="${dir#copy }"; dir="${dir/#\~/$HOME}"
+      [[ -d $dir ]] || continue
+      for dest in "$dir"/ade-*; do
+        [[ -d $dest && ! -L $dest && -f $dest/.skill-everywhere && ! -L $dest/.skill-everywhere ]] || continue
+        sname="${dest##*/ade-}"
+        [[ " ${names[*]:-} " == *" $sname "* ]] && continue
+        is_listed=0
+        for r in "${retired_skills[@]:-}"; do
+          [[ $r == "$sname" ]] && { is_listed=1; break; }
+        done
+        ((is_listed)) && continue
+        src_line="$(ghead -1 -- "$dest/.skill-everywhere" 2>/dev/null || true)"
+        [[ $src_line == "source=djbclark-ade/skills/$sname" && ! -e $ade_root/$sname ]] || continue
+        if [[ $mode == check ]]; then
+          printf 'warning: retired ADE skill copy still present: %s (run skill-everywhere --all to remove)\n' "$dest" >&2
+          rc=1
+        else
+          _dangling_retired_header
+          act "remove retired $dest" rm -rf -- "$dest"
+          ((dry)) || { _ledger_del_entry copy "$dest"; printf '  %-13s removed retired %s\n' "$bin" "$dest"; }
+        fi
+      done
+      continue
+    fi
+    [[ $dir == via* || $dir == x* ]] && continue
+    dir="${dir/#\~/$HOME}"
+    [[ -d $dir ]] || continue
+    [[ $seen_dirs == *"|$dir|"* ]] && continue
+    seen_dirs="${seen_dirs}${dir}|"
+    for l in "$dir"/*; do
+      [[ -L $l && ! -e $l ]] || continue
+      sname="${l##*/}"
+      [[ $sname == paseo ]] && continue
+      [[ " ${names[*]:-} " == *" $sname "* ]] && continue
+      is_listed=0
+      for r in "${retired_skills[@]:-}"; do
+        [[ $r == "$sname" ]] && { is_listed=1; break; }
+      done
+      ((is_listed)) && continue
+      tgt="$(greadlink -- "$l" 2>/dev/null)" || continue
+      matched=0
+      for rp in "${active_root_prefixes[@]:-}"; do
+        [[ -n $rp && $tgt == "$rp/$sname" ]] && { matched=1; break; }
+      done
+      ((matched)) || continue
+      if [[ $mode == check ]]; then
+        printf 'warning: dangling retired skill link still present: %s -> %s (run skill-everywhere --all to remove)\n' "$l" "$tgt" >&2
+        rc=1
+      else
+        _dangling_retired_header
+        act "remove retired $l" rm -- "$l"
+        ((dry)) || { _ledger_del_entry link "$l"; printf '  %-13s removed retired %s\n' "$bin" "$l"; }
+      fi
+    done
+  done <<<"$targets"
+}
+dangling_retired_step
+
 # Reconcile old-site-only skills left behind after switching active site roots between legacy ~/ops
 # and ~/tendcf-ops/tendcf-{private,public}-<slug> (2026-11-24, queue #123). Runs in --all link and
 # --check --all modes only; foreign symlinks and foreign real directories are never touched.
