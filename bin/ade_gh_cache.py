@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """ade_gh_cache: shared GitHub REST ETag cache, cached login, and 20% REST-core reserve ledger.
 
 Pure stdlib (Python 3.9+), zero external dependencies. Used by `bin/ade-merge-ready`,
