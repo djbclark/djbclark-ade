@@ -76,12 +76,12 @@ required_features = ["strict-json", "embedded-nul-rejection", "json-backslash-ro
 id = "hermes-agent"
 owner = "djbclark-ade"
 upstream = "https://github.com/NousResearch/hermes-agent"
-fork = "https://github.com/djbclark/hermes-agent"
-channel = "main"
+fork = "https://github.com/frdminc/hermes-agent"
+channel = "stable"
 strategy = "merge"
 compatibility_group = "hermes-runtime"
 catalog_ids = []
-required_features = ["acp-goal-parity"]
+required_features = ["acp-goal-parity", "acp-failed-turn-refusal"]
 
 [[component]]
 id = "pi-goal"

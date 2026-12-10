@@ -108,7 +108,7 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 45
+    assert len(by_id) == 46
     messaging = by_id["paseo-agent-message-queue-defaults"]
     assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
     assert messaging["status"] == "carried"
@@ -156,8 +156,16 @@ def test_shipped_registry_is_valid():
     assert b8_ordering["trial_required"] is False
     hermes_goal = by_id["hermes-acp-goal-parity"]
     assert hermes_goal["component"] == "hermes-agent"
+    assert hermes_goal["repo"] == "frdminc/hermes-agent"
     assert hermes_goal["status"] == "carried"
     assert hermes_goal["expected_head"] == "885ab7cb4f4295fabed45a7f208e77df59f13c22"
+    hermes_failed = by_id["hermes-acp-surface-failed-turns"]
+    assert hermes_failed["component"] == "hermes-agent"
+    assert hermes_failed["repo"] == "NousResearch/hermes-agent"
+    assert hermes_failed["pr"] == 160149
+    assert hermes_failed["expected_head"] == "5a90a6e5187cbef3aceede0b930a08e0235209de"
+    assert hermes_failed["status"] == "carried"
+    assert hermes_failed["targets"] == ["macos-build-1"]
     for b7_id, sha, expected_status in (
         ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce", "landed:7"),
         ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2", "upstreamed"),

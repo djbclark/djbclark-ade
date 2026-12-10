@@ -539,7 +539,7 @@ notes = "PARKED, NOT FOR BUILD 2: status dropped so apply never selects it (the 
 [[pick]]
 id = "hermes-acp-goal-parity"
 component = "hermes-agent"
-repo = "djbclark/hermes-agent"
+repo = "frdminc/hermes-agent"
 branch = "feat/acp-goal-upstream"
 expected_head = "885ab7cb4f4295fabed45a7f208e77df59f13c22"
 intent = "route /goal and /subgoal commands and post-turn goal continuation in Hermes ACP adapter"
@@ -547,7 +547,21 @@ target = "macos-build-1"
 status = "carried"
 trial_required = false
 order = 95
-notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on djbclark/hermes-agent:main (bb421d49dc) with authorize_gate=lambda: None + unmocked dispatch_goal_command test pushed to djbclark/hermes-agent:feat/acp-goal-upstream; applied live to ~/.hermes/hermes-agent @ ff971b078b via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
+notes = "operator-approved 2026-11-30 (/steps 1/4); clean 1-commit branch on main (bb421d49dc) with authorize_gate=lambda: None + unmocked dispatch_goal_command test pushed to frdminc/hermes-agent:feat/acp-goal-upstream; landed on frdminc/hermes-agent:main at 815e2a21345b2f2e4a527c673ca3f77c0354a732 via cherry-pick -x; upstream GraphQL CreatePullRequest refused by NousResearch repo policy, compare URL https://github.com/NousResearch/hermes-agent/compare/main...djbclark:hermes-agent:feat/acp-goal-upstream"
+
+[[pick]]
+id = "hermes-acp-surface-failed-turns"
+component = "hermes-agent"
+repo = "NousResearch/hermes-agent"
+pr = 160149
+expected_head = "5a90a6e5187cbef3aceede0b930a08e0235209de"
+intent = "surface failed ACP turns as refusal instead of end_turn and emit diagnostic after partial stream"
+target = "macos-build-1"
+status = "carried"
+upstream = "https://github.com/NousResearch/hermes-agent/pull/160149"
+trial_required = false
+order = 96
+notes = "open upstream PR https://github.com/NousResearch/hermes-agent/pull/160149 (ports Fix 2 from closed #105456); verified absent in NousResearch/hermes-agent v1.0.0"
 
 [[pick]]
 id = "pr-radar-gitlink-casefold"
