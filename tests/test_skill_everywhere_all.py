@@ -1717,6 +1717,18 @@ def test_dangling_retired_ade_links_and_grokbot_copies_pruned_safely(catalog, tm
     (retired_grok / ".skill-everywhere").write_text("source=djbclark-ade/skills/bigteam\n", encoding="utf-8")
     (retired_grok / "SKILL.md").write_text("---\nname: bigteam\n---\n", encoding="utf-8")
 
+    # An unavailable source symlink still represents a managed skill.
+    unavailable_source = public / "linked-skill"
+    unavailable_source.symlink_to(tmp_path / "offline-checkout" / "linked-skill")
+    unavailable_link = agents_dir / "linked-skill"
+    unavailable_link.symlink_to(unavailable_source)
+    unavailable_copy = grok_dir / "ade-linked-skill"
+    unavailable_copy.mkdir()
+    (unavailable_copy / ".skill-everywhere").write_text(
+        "source=djbclark-ade/skills/linked-skill\n", encoding="utf-8"
+    )
+    (unavailable_copy / "SKILL.md").write_text("---\nname: linked-skill\n---\n", encoding="utf-8")
+
     # 3. Entries that MUST NOT be touched:
     #    - foreign dangling symlink
     #    - dangling symlink into an ABSENT root (chrome-use root removed)
@@ -1749,6 +1761,7 @@ def test_dangling_retired_ade_links_and_grokbot_copies_pruned_safely(catalog, tm
     assert "dangling retired skill link still present" in chk_before.stderr
     assert "bigteam" in chk_before.stderr and "cow-workspaces" in chk_before.stderr
     assert "retired ADE skill copy still present" in chk_before.stderr
+    assert "linked-skill" not in chk_before.stderr
     assert "foreign-gone" not in chk_before.stderr
     assert "chrome-skill" not in chk_before.stderr
 
@@ -1763,6 +1776,8 @@ def test_dangling_retired_ade_links_and_grokbot_copies_pruned_safely(catalog, tm
     applied = run(catalog, "--all")
     assert applied.returncode == 0, applied.stdout + applied.stderr
     assert "== dangling retired skills" in applied.stdout
+    assert unavailable_link.readlink() == unavailable_source
+    assert (unavailable_copy / "SKILL.md").is_file()
     assert not os.path.lexists(agents_dir / "bigteam")
     assert not os.path.lexists(agents_dir / "cow-workspaces")
     assert not retired_grok.exists()

@@ -161,7 +161,9 @@ ships a `SKILL.md` in a root; `--check --all` warns on stderr and exits 1 while
 any retired symlink or managed copy remains. Since 2026-12-10 (issue #1454),
 `dangling_retired_step()` in `--all` and `--check --all` also automatically
 detects and prunes any dangling symlink (`-L` and `! -e`) whose target is
-`<root>/<name>` inside a currently present managed skill root (plus retired ADE
+`<root>/<name>` inside a currently present managed skill root when the source
+entry is absent. Source entries that are themselves symlinks are preserved
+while their targets are unavailable. This also applies to retired ADE
 Grok Bot copies with a regular non-symlink `.skill-everywhere` marker when
 `$ade_root/<name>` is absent), while leaving foreign links, real directories,
 and links to absent/unmounted checkouts untouched. Set `SKILL_EVERYWHERE_BIN_DIR` in

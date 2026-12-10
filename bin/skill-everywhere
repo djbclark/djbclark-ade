@@ -854,6 +854,7 @@ retired_step
 # Safety guards:
 # - Only acts on dangling symlinks (`-L` and `! -e`) whose exact `readlink` target is `<root>/<sname>`
 #   under a root directory that actually exists (`-d $root`) — an absent/unmounted checkout never loses links.
+# - Preserve a source entry that is itself a symlink, including when its target is unavailable.
 # - Live symlinks, foreign dangling symlinks, and real directories are never touched.
 # - Names already in `retired_skills` are skipped so `--check --all` emits no duplicate warning.
 dangling_retired_step() {
@@ -895,7 +896,7 @@ dangling_retired_step() {
         done
         ((is_listed)) && continue
         src_line="$(ghead -1 -- "$dest/.skill-everywhere" 2>/dev/null || true)"
-        [[ $src_line == "source=djbclark-ade/skills/$sname" && ! -e $ade_root/$sname ]] || continue
+        [[ $src_line == "source=djbclark-ade/skills/$sname" && ! -e $ade_root/$sname && ! -L $ade_root/$sname ]] || continue
         if [[ $mode == check ]]; then
           printf 'warning: retired ADE skill copy still present: %s (run skill-everywhere --all to remove)\n' "$dest" >&2
           rc=1
@@ -927,7 +928,7 @@ dangling_retired_step() {
       for rp in "${active_root_prefixes[@]:-}"; do
         [[ -n $rp && $tgt == "$rp/$sname" ]] && { matched=1; break; }
       done
-      ((matched)) || continue
+      ((matched)) && [[ ! -L $tgt ]] || continue
       if [[ $mode == check ]]; then
         printf 'warning: dangling retired skill link still present: %s -> %s (run skill-everywhere --all to remove)\n' "$l" "$tgt" >&2
         rc=1
