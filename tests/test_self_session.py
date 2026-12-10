@@ -1416,6 +1416,40 @@ def test_finish_waits_for_a_stable_idle_window_then_archives(setup):
     only_reads_and_archive(native)
 
 
+def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypatch):
+    service, native, path = finished_up_to_archive(setup)
+    monkeypatch.setattr(ss.socket, 'gethostname', lambda: 'bigmac.example')
+    original_native = service.native
+    successor_workspace = 'wks_0123456789abcdef'
+    native.workspaces.append({'workspaceId': successor_workspace, 'name': 'LEAD p (routing)'})
+    native.rows[SUCC]['Name'] = 'Stale tab before finish repairs identity'
+
+    def with_live_workspace(*args, **kwargs):
+        rows = original_native(*args, **kwargs)
+        if args == ('agent', 'ls', '-a', '-g'):
+            return [{**row, 'workspaceId': successor_workspace} if row['id'] == SUCC else row for row in rows]
+        return rows
+
+    monkeypatch.setattr(service, 'native', with_live_workspace)
+    messages = []
+    service.progress = messages.append
+    result = service.finish(path)
+    assert result['successor_location'] == {
+        'status': 'verified', 'computer': 'bigmac', 'workspace_name': 'LEAD p (routing)',
+        'workspace_id': successor_workspace, 'window_name': 'LEAD p (routing)',
+        'tab_name': 'Lead (self-handoff successor)',
+    }
+    assert messages[-1] == (
+        'Successor on bigmac → workspace LEAD p (routing) (wks_0123456789abcdef) '
+        '→ window LEAD p (routing) → tab Lead (self-handoff successor)'
+    )
+
+    native.workspaces.pop()
+    assert service.finish(path)['successor_location']['status'] == 'unverified'
+    assert json.loads(path.read_text())['successor_location']['workspace_name'] is None
+    assert native.archived == 1
+
+
 def test_a_busy_sample_restarts_the_window(setup):
     service, native, path = finished_up_to_archive(setup)
     native.status_at = lambda now: 'running' if 30 <= now < 40 else 'idle'  # idle 30 s, busy 10 s, idle again
