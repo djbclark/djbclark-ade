@@ -82,16 +82,27 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
             rec["Labels"] = labels
         return rec
 
-    # Eligible providers: claude, codex, pi (bare or provider/model) when running + no pending cards
+    # Eligible providers: claude, codex, pi (bare or provider/model) when running + no pending cards + authenticated sender
     for prov in ("claude", "claude/claude-sonnet-5-5", "codex", "codex/gpt-6-sol", "pi", "pi/opencode-go/model"):
         ok, reason = ts.should_promote_to_steer(
-            TARGET_CODEX, inspect_fn=lambda _t, p=prov: mk_rec(p), labels_fn=lambda _t: {}, env=env, now=1700000000.0
+            TARGET_CODEX,
+            inspect_fn=lambda _t, p=prov: mk_rec(p),
+            labels_fn=lambda _t: {},
+            sender_id=SENDER_LEAD,
+            env=env,
+            now=1700000000.0,
         )
         assert ok is True, (prov, reason)
 
+    # Codex P2 Security: sourceless / unauthenticated wake (no PASEO_AGENT_ID) MUST fail closed to queue.
+    ok, reason = ts.should_promote_to_steer(
+        TARGET_CODEX, inspect_fn=lambda _t: mk_rec("codex"), labels_fn=lambda _t: {}, sender_id="", env=env, now=1700000000.0
+    )
+    assert ok is False and reason == "unauthenticated_sender"
+
     # H1: Missing Labels AND labels_fn=None MUST fail closed!
     ok, reason = ts.should_promote_to_steer(
-        TARGET_CODEX, inspect_fn=lambda _t: mk_rec("codex"), labels_fn=None, env=env, now=1700000000.0
+        TARGET_CODEX, inspect_fn=lambda _t: mk_rec("codex"), labels_fn=None, sender_id=SENDER_LEAD, env=env, now=1700000000.0
     )
     assert ok is False and reason == "labels_unavailable"
 
@@ -192,6 +203,7 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
         TARGET_CODEX,
         inspect_fn=lambda _t: mk_rec("codex"),
         labels_fn=lambda _t: {"ade.nosteer_until": "2020-01-01T00:00:00Z"},
+        sender_id=SENDER_LEAD,
         env=env,
         now=1700000000.0,
     )
@@ -299,7 +311,7 @@ sys.exit(0)
     )
     fake_paseo.chmod(0o755)
     base_env = {
-        "PATH": f"{tmp_path}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
         "ADE_REAL_PASEO": str(fake_paseo),
         "ADE_PYTHON": sys.executable,
@@ -328,6 +340,21 @@ sys.exit(0)
         assert send_call[send_call.index("--behavior") + 1] == "steer"
         assert any(c == ["ls", "-g", "--background", "--json"] for c in calls)
         assert any(c == ["agent", "inspect", "--json", "--", tid] for c in calls)
+
+    # Sourceless wake (missing PASEO_AGENT_ID, e.g. ade-coord NATS/cloud wake) -> stays on queue!
+    log_path.unlink(missing_ok=True)
+    env_no_sender = {k: v for k, v in base_env.items() if k != "PASEO_AGENT_ID"}
+    p_nosend = subprocess.run(
+        [str(SHIM), "send", TARGET_CODEX, "wake", "--json", "--no-wait", "--behavior", "queue"],
+        env=env_no_sender,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_nosend.returncode == 0, p_nosend.stderr
+    calls_ns = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+    send_ns = [c for c in calls_ns if c[:1] == ["send"]][-1]
+    assert send_ns[send_ns.index("--behavior") + 1] == "queue"
 
     # External-review sender -> stays on queue even when targeting running Codex (H2)!
     log_path.unlink(missing_ok=True)

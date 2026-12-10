@@ -251,19 +251,22 @@ def should_promote_to_steer(
         if until is None or until > ts:
             return False, "nosteer_until"
 
-    # Sender external-review check (docs/messaging-architecture.md & Rule 13): external reviewers never steer.
+    # Require an authenticated sender (`PASEO_AGENT_ID`) and reject external reviewers
+    # (docs/messaging-architecture.md & Rule 13): sourceless wakes (e.g. NATS/cloud inbox wakes
+    # with `PASEO_AGENT_ID` stripped) and external reviewers must remain queued.
     eff_sender = (sender_id if sender_id is not None else (proc_env.get("PASEO_AGENT_ID") or "")).strip()
-    if eff_sender:
-        if labels_fn is None:
-            return False, "sender_labels_unavailable"
-        try:
-            sender_labels = labels_fn(eff_sender)
-        except Exception:  # noqa: BLE001
-            return False, "sender_label_check_error"
-        if sender_labels is None:
-            return False, "sender_label_check_unavailable"
-        if sender_labels.get("ade.kind", "").strip().lower() == "external-review":
-            return False, "sender_external_review"
+    if not eff_sender:
+        return False, "unauthenticated_sender"
+    if labels_fn is None:
+        return False, "sender_labels_unavailable"
+    try:
+        sender_labels = labels_fn(eff_sender)
+    except Exception:  # noqa: BLE001
+        return False, "sender_label_check_error"
+    if sender_labels is None:
+        return False, "sender_label_check_unavailable"
+    if sender_labels.get("ade.kind", "").strip().lower() == "external-review":
+        return False, "sender_external_review"
 
     return True, f"temp_steer:{base_prov}"
 
