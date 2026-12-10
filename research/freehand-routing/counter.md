@@ -33,9 +33,9 @@ Both sides:
 - Supporting [E0002]: "beat[s] GUI-equipped first-party and open-source stacks on OSWorld 2.1 on both Astra (76.2%, $3.96, 12.0 min) and Opus (80.1%, $2.09, 15.5 min) at roughly one-quarter the first-party cost"
 - Limiting [E0017]: "Claude subscriptions cannot be used; Claude models need an API key."
 - Limiting [E0029]: "require(config.get(\"auth\") != \"none\" or config[\"provider\"] != providers.ANTHROPIC, \"Anthropic Messages currently requires an API key; use an API-key connection.\")"
-- Limiting [E0037]: "the router's `claude` service (the default `djbclark@gmail.com` login, which has Mythos access) takes `frontier` slices on **Mythos 5.2** ... That gmail login also has Cyber Verification on Opus 5.5 and Sonnet 5.5"
+- Limiting [E0037]: "takes `frontier` slices on **Mythos 5.2** (`claude-mythos-5-2`) instead of Fable 5.2 ... That gmail login also has Cyber Verification on Opus 5.5 and Sonnet 5.5"
 
-Scope: Freehand's Opus 5.5 advantage is empirically strong (`61.9%` vs `54.9%` TB4, `66.5%` vs `62.2%` ALE, `80.1%` vs `74.9%` OSWorld 2.1), so it dominates `Pi` and `Claude Code` when spending `ANTHROPIC_API_KEY` or Vertex credits. However, Freehand cannot use Claude Max/Pro subscription logins, ruling out replacement of ADE's `claude` subscription service.
+Scope: Freehand's Opus 5.5 advantage improves on observed `Opus 5.5` configurations (`61.9%` vs `54.9%` TB4, `66.5%` vs `62.2%` ALE, `80.1%` vs `74.9%` OSWorld 2.1), so it outperforms `Pi` and `Claude Code` when spending `ANTHROPIC_API_KEY` or Vertex credits. However, Freehand cannot use Claude Max/Pro subscription logins, ruling out replacement of ADE's `claude` subscription service.
 
 ### [E0023] [E0030] Newer near-frontier and open-weights models (`GPT-6.2 Sol`, `Kimi K3.1 Pro`) can safely replace `Codex` and `Pi` via Freehand
 
@@ -49,7 +49,7 @@ Both sides:
 - Limiting [E0033]: "const OPENCODE_SESSION_HEADER = \"x-opencode-session\"; ... Adds OpenCode's required per-conversation routing header before API dispatch."
 - Limiting [E0040]: "1. **Cache-write surcharges apply only to Kimi and Qwen:** `kimi-k3.1-pro` (`$2.00` 5m / `$4.00` 1h CW) ... pay cache writes"
 
-Scope: Neither `GPT-6.2 Sol` nor `Kimi K3.1 Pro` has published Freehand benchmark runs. Extrapolating from `tbench.ai` (`61.5%` and `59.7%`, above `GPT-6 Astra`'s `60.3%`) is an inference that requires a local canary, and `go`/`clinepass` routing faces concrete wire-header (`x-opencode-session`) and cache-write (`$2.00–$4.00` CW without `openai-chat` rolling breakpoints) hazards [E0031][E0033][E0040].
+Scope: Neither `GPT-6.2 Sol` (`61.5%`) nor `Kimi K3.1 Pro` (`59.7%`, below `GPT-6 Astra`'s `60.3%`) has published Freehand benchmark runs. Extrapolating from `tbench.ai` is an inference requiring a local canary, and OpenCode `go` / `clinepass` routing faces a verified OpenCode Go `x-opencode-session` transport mismatch (`E0031`, `E0033`) and modeled cache-write sensitivity (`$2.00–$4.00` per 1M fresh tokens in `E0040`, though Go Plus availability and modeled pricing argue against claiming general unavailability).
 
 ### [E0016] Freehand can serve as an unconditional drop-in replacement across all ADE task kinds
 
