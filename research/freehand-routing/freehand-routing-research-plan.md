@@ -2,7 +2,7 @@
 
 ## Intake & Disambiguation
 
-- **Question:** Which frontier and near-frontier models on this machine should be routed through Microsoft Freehand (`microsoft/FreeHand`, `freehand-ai`, disambiguated from the voice-to-text/typo "microsoft freelance" using local install `/Users/djbclark/.local/bin/freehand` and Paseo branch `feat/freehand-provider-plugin`) instead of their vendor harness (`Codex`, `Claude Code`, `Antigravity`, `Cursor`) or `Pi`, preserving equal or higher intelligence while improving token/cost efficiency?
+- **Question:** Which frontier and near-frontier models on this machine should be routed through Microsoft Freehand (`microsoft/FreeHand`, `freehand-ai`, disambiguated from the voice-to-text/typo "microsoft freelance" using local install `~/.local/bin/freehand` and Paseo branch `feat/freehand-provider-plugin`) instead of their vendor harness (`Codex`, `Claude Code`, `Antigravity`, `Cursor`) or `Pi`, preserving equal or higher intelligence while improving token/cost efficiency?
 - **Deliverable:** Evidence-grounded decision report (`freehand-routing-research-report.md` -> `report.md`) with verified `evidence.jsonl`, `counter.md`, slice notes, and independent cross-family refute-mode review (`review.md`), without mutating live `config/ade.toml`.
 - **Audience & Stakes:** Operator (`djbclark`) and `djbclark-ade` routing maintainers; medium-high operational stakes (controls subscription burn, prompt caching, and benchmark accuracy across paid plans and `techno-euphora` substrates).
 - **Freshness need:** Current as of **2026-12-10** (`freehand-ai` `0.1.5`, `arXiv:2612.02442`, live `tbench.ai`, `djbclark-ade` `HEAD` `29c5ecfca`, live `aiuse`/`paseo` telemetry).
@@ -25,7 +25,7 @@
 
 ## Search Preflight (Step P) & Role-to-Model Map
 
-- **Lead preflight:** `PROBE-OK https://www.rfc-editor.org/rfc/rfc9110.txt | Request for Comments: 9110 — HTTP Semantics` (via `/Users/djbclark/src/djbclark-ade/bin/ade-web fetch`, provider `jina`, `exit_code: 0`; Firecrawl returned `HTTP 502` so Jina fallback active per user instruction).
+- **Lead preflight:** `PROBE-OK https://www.rfc-editor.org/rfc/rfc9110.txt | Request for Comments: 9110 — HTTP Semantics` (via `bin/ade-web fetch`, provider `jina`, `exit_code: 0`; Firecrawl returned `HTTP 502` so Jina fallback active per user instruction).
 - **Role-to-model map:**
   - **Lead, Slice Execution, Counter-Evidence & Writer:** Current orchestrator session (`antigravity/gemini-pro-orchestrator`, Carbon/Orchestrator) running slices sequentially into distinct `notes/*.md` files. (Note: `cursor-grok` is at `0.0% remaining` resetting in `598.4h`, and `claude` at `40.0%` is excluded for transient slices by the `60%` keeper-reserve cap.)
   - **Independent Cross-Family Reviewer (`review.md`):** Dispatched via `route_agent.py plan --kinds judgment --local-only` onto `codex/gpt-6.2-sol --thinking high` (`98%` Codex quota remaining, distinct OpenAI family vs lead).
