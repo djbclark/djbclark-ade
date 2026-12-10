@@ -171,20 +171,6 @@ else:
     for acct in d.get("unmapped") or []:
         items.append((recipient + "|unmapped|%s" % acct,
                       "account %s has no quota mapping — its Pi agents cannot be judged" % acct))
-    if not d.get("quota_error"):
-        next_unread_counts = {}
-        raw_unread_mapped = d.get("unread_mapped") or []
-        if isinstance(raw_unread_mapped, list):
-            for acct in raw_unread_mapped:
-                if not isinstance(acct, str) or not acct:
-                    continue
-                count = unread_counts.get(acct, 0) + 1
-                next_unread_counts[acct] = count
-                if count >= unread_threshold:
-                    items.append((recipient + "|unread-mapped|%s" % acct,
-                                  "mapped account %s missing from aiuse for %d consecutive scans — its Pi agents cannot be judged" % (acct, count)))
-                else:
-                    sys.stderr.write("ade-supervisor-scan: mapped account %s transiently unread (%d/%d scans)\n" % (acct, count, unread_threshold))
     for acct in d.get("low") or []:
         rec = (d.get("accounts") or {}).get(acct) or {}
         items.append((recipient + "|thin|%s" % acct,
@@ -197,6 +183,22 @@ else:
         carry = sorted(told)
         next_unread_counts = dict(unread_counts)
     else:
+        if not d.get("quota_error"):
+            raw_unread_mapped = d.get("unread_mapped")
+            if raw_unread_mapped is None:
+                raw_unread_mapped = []
+            if isinstance(raw_unread_mapped, list):
+                next_unread_counts = {}
+                for acct in raw_unread_mapped:
+                    if not isinstance(acct, str) or not acct:
+                        continue
+                    count = unread_counts.get(acct, 0) + 1
+                    next_unread_counts[acct] = count
+                    if count >= unread_threshold:
+                        items.append((recipient + "|unread-mapped|%s" % acct,
+                                      "mapped account %s missing from aiuse for %d consecutive scans — its Pi agents cannot be judged" % (acct, count)))
+                    else:
+                        sys.stderr.write("ade-supervisor-scan: mapped account %s transiently unread (%d/%d scans)\n" % (acct, count, unread_threshold))
         plan = []                               # the re-handoff this run WOULD do; nothing here performs one (Carried 70)
         for ps in stuck:
             pfamily = ps.get("family") or "pi"                            # an entry from an older ade-pi-stuck is a Pi one

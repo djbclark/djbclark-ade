@@ -188,8 +188,12 @@ def is_known_mapped_account(acct):
         return False
     if acct in SINGLE_ACCOUNT_MAPPED:
         return True
-    return any(acct.startswith(f"{prefix}-") and len(acct) > len(prefix) + 1
-               for prefix in SUBACCOUNT_POOLS.values())
+    for prefix in SUBACCOUNT_POOLS.values():
+        if acct.startswith(f"{prefix}-"):
+            suffix = acct[len(prefix) + 1:]
+            if re.fullmatch(r"[A-Za-z0-9._-]+", suffix):
+                return True
+    return False
 
 
 def account_for_pool(pool):

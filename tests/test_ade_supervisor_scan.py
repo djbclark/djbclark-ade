@@ -60,6 +60,7 @@ def _run(bin_dir: Path, home: Path, lead: str | None = LEAD) -> int:
     env = dict(os.environ, HOME=str(home), PATH=f"{bin_dir}:{os.environ['PATH']}", ADE_PASEO_TRANSPORT="cli")
     env.pop("ADE_PASEO_URL", None)
     env.pop("ADE_SUPERVISOR_LEAD", None)
+    env.pop("ADE_SUPERVISOR_UNREAD_THRESHOLD", None)
     env.pop("BASH_ENV", None)                       # bash would source ~/.bashrc, which puts the REAL paseo and
     env.pop("ENV", None)                            # hermes-ping ahead of the test's fakes (tests/test_ade_paseo_guard.py)
     env["ADE_SUPERVISOR_STATE_DIR"] = str(state)
