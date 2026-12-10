@@ -305,6 +305,21 @@ IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", 
                "sequencer", "BISECT_LOG")
 
 
+def _has_active_workspace_claim(path: Path) -> bool:
+    """True when `path` sits inside a git workspace with an active, unexpired ade_claims record for its root."""
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import ade_claims  # noqa: PLC0415
+
+        ws = ade_claims.find_workspace(path)
+        if ws is None:
+            return False
+        return ade_claims.find_claim(ws, active_only=True) is not None
+    except Exception:  # noqa: BLE001 - fail closed if claims state is unreadable
+        return False
+
+
 def check_workspace(wt: Path) -> tuple[str, str]:
     """Refuse unsuitable worktrees; return (branch, head)."""
     if not wt.is_dir():
@@ -312,8 +327,8 @@ def check_workspace(wt: Path) -> tuple[str, str]:
     primary = is_primary_checkout(wt)
     if primary is None:
         raise RegistryError(f"workspace {wt} is not a git work tree")
-    if primary:
-        raise Refused("workspace is a primary checkout; use a linked worktree (AGENTS.md order 9)")
+    if primary and not _has_active_workspace_claim(wt):
+        raise Refused("workspace is a primary checkout; use a linked worktree or claimed CoW pasture (AGENTS.md order 9)")
     for name in IN_PROGRESS:
         path = git_ok(wt, "rev-parse", "--git-path", name).strip()
         path = Path(path) if os.path.isabs(path) else wt / path
@@ -583,9 +598,9 @@ def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | 
     registry = registry.resolve()
     primary = is_primary_checkout(registry.parent)
     if primary is None:
-        raise Refused("the registry is not inside a git work tree; edit it in a linked worktree")
-    if primary:
-        raise Refused("refusing to edit the registry in a primary checkout; use a linked worktree and a PR")
+        raise Refused("the registry is not inside a git work tree; edit it in a linked worktree or claimed CoW pasture")
+    if primary and not _has_active_workspace_claim(registry.parent):
+        raise Refused("refusing to edit the registry in a primary checkout; use a linked worktree or claimed CoW pasture and a PR")
     original = load_registry(registry, forks)
     current = next((e for e in original if e["id"] == pick_id), None)
     if current is None:

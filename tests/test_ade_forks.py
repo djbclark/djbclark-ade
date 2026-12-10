@@ -51,6 +51,12 @@ def test_repo_policy_and_observation_do_not_claim_qualification():
     assert report["policy_valid"] is True
     assert all(not row["eligible"] and not row["authorized"] for row in report["components"])
     assert all(row["running_revision"] is None for row in report["components"])
+    for row in rows:
+        assert not row["fork"].startswith("https://github.com/djbclark/"), f"stale fork URL on {row['id']}"
+        if row["strategy"] == "merge":
+            assert row["channel"] == "stable" or row["channel"].startswith("branch:"), (
+                f"merge component {row['id']} has unsupported ade-fork-sync channel {row['channel']!r}"
+            )
 
 
 @pytest.mark.parametrize("change", [
@@ -60,6 +66,11 @@ def test_repo_policy_and_observation_do_not_claim_qualification():
     lambda s: s.replace('strategy = "merge"', 'strategy = ["merge"]'),
     lambda s: s.replace('strategy = "merge"', 'strategy = { name = "merge" }'),
     lambda s: s.replace('strategy = "merge"', 'strategy = "patch-queue"'),
+    lambda s: s.replace('channel = "stable"', 'channel = "branch:"'),
+    lambda s: s.replace('channel = "stable"', 'channel = "branch:../bad"'),
+    lambda s: s.replace('channel = "stable"', 'channel = "branch:bad/"'),
+    lambda s: s.replace('channel = "stable"', 'channel = "branch:bad.lock"'),
+    lambda s: s.replace('channel = "stable"', 'channel = "branch:a//b"'),
     lambda s: s.replace('required_features = ["retains-feature"]', 'required_features = []'),
     lambda s: s.replace('catalog_ids = ["pilot"]', 'catalog_ids = ["pilot", "pilot"]'),
     lambda s: s.replace('https://github.com/upstream/pilot', 'https://token@github.com/upstream/pilot'),

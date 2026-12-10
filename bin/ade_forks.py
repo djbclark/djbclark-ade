@@ -19,6 +19,23 @@ from urllib.parse import urlsplit
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "forks.toml"
 IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _valid_channel(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if IDENTIFIER.fullmatch(value):
+        return True
+    if value.startswith("branch:"):
+        branch = value.removeprefix("branch:")
+        return (
+            bool(TAG_PREFIX.fullmatch(branch))
+            and not branch.endswith("/")
+            and not branch.endswith(".lock")
+            and ".." not in branch
+            and "//" not in branch
+        )
+    return False
 STRATEGIES = {"merge", "patch-queue", "master-snapshot"}
 FIELDS = {
     "id", "owner", "upstream", "fork", "channel", "tag_prefix", "strategy",
@@ -47,10 +64,12 @@ def load_policy(path: Path | None = None) -> list[dict[str, Any]]:
     for row in rows:
         if not isinstance(row, dict) or set(row) - FIELDS:
             raise PolicyError("unknown fork component fields")
-        for key in ("id", "owner", "channel", "compatibility_group"):
+        for key in ("id", "owner", "compatibility_group"):
             value = row.get(key)
             if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
                 raise PolicyError(f"invalid fork component {key}")
+        if not _valid_channel(row.get("channel")):
+            raise PolicyError("invalid fork component channel")
         if row["id"] in ids:
             raise PolicyError(f"duplicate fork id: {row['id']}")
         ids.add(row["id"])

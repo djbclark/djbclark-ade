@@ -77,7 +77,7 @@ id = "paseo-shift-drag-copy"
 component = "paseo"
 repo = "frdminc/paseo"
 branch = "feat/shift-drag-copy"
-expected_head = "637d432a6cd9b417da943e472de6454e3ef28db1"
+expected_head = "fdae39139d30c169872a987a8814988241de0b81"
 exclude = ["2085870963f8de732d7233ad0b42034b18d9142e"]
 intent = "Shift-drag copy"
 target = "desktop-build-12"
@@ -85,7 +85,7 @@ status = "carried"
 trial_required = false
 upstream = "https://github.com/getpaseo/paseo/discussions/10542"
 order = 25
-notes = "on upstream/main 2445adecd; security review APPROVE at e2cd572a, CI green https://github.com/frdminc/paseo/actions/runs/45040296766; operator hand-tested 2026-11-22: shift-drag is working, so the hold is released and the trial is satisfied; shift-drag lead 5d854159-afab-4231-983c-09e7e0851997 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | desktop-build-12 includes the Shift-click compatibility fix 637d432a6 | draft upstream PR https://github.com/getpaseo/paseo/pull/11500 (Discussion #10542)."
+notes = "on upstream/main 2445adecd; security review APPROVE at e2cd572a, CI green https://github.com/frdminc/paseo/actions/runs/45040296766; operator hand-tested 2026-11-22: shift-drag is working, so the hold is released and the trial is satisfied; shift-drag lead 5d854159-afab-4231-983c-09e7e0851997 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23, SMOKE PASS live on bigmac) | desktop-build-12 includes the Shift-click compatibility fix 637d432a6 | draft upstream PR https://github.com/getpaseo/paseo/pull/11500 (Discussion #10542) | 2026-12-10: rebased onto upstream/main 4f65e6b3c at fdae39139d30c169872a987a8814988241de0b81 (106/106 Chromium browser tests pass, DRAFT preserved)."
 
 [[pick]]
 id = "paseo-sync-sidebar-order"
@@ -150,7 +150,7 @@ status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/12435"
 trial_required = false
 order = 50
-notes = "Fork 12 PR frdminc/paseo#14, exact source commit on release/fork12-v0.20.1-proof4; parent d2b700df. Carries explicit top-level MCP queue support from upstream PR #12431 and configurable agent message/notification defaults from draft PR #12435. Keep carried across fork rebases until upstream includes both behaviors; The listed desktop/android build-12 targets are starting builds; carried selection includes later builds automatically. | 2026-12-10 Fork 13 audit: companion open PR https://github.com/getpaseo/paseo/pull/12431 3-commit Blocker-fix delta (ce661676a..0181e9e9d) tracked separately by paseo-mcp-sourceless-queue-guidance."
+notes = "Fork 12 PR frdminc/paseo#14, exact source commit on release/fork12-v0.20.1-proof4; parent d2b700df. Carries explicit top-level MCP queue support from upstream PR #12431 and configurable agent message/notification defaults from draft PR #12435. Keep carried across fork rebases until upstream includes both behaviors; The listed desktop/android build-12 targets are starting builds; carried selection includes later builds automatically. | 2026-12-10 Fork 13 audit: companion open PR https://github.com/getpaseo/paseo/pull/12431 3-commit Blocker-fix delta (ce661676a..0181e9e9d) tracked separately by paseo-mcp-sourceless-queue-guidance; upstream PR #12435 rebased MERGEABLE on upstream/main 4f65e6b3c at 550427eb01ba3365e1120cb84577a3215906c12f."
 
 [[pick]]
 id = "worktree-setup-sharp-global-libvips"
@@ -582,7 +582,7 @@ notes = "operator-approved 2026-12-01 (/steps 1/1, Issue #1119); rebased onto om
 [[pick]]
 id = "pi-goal-pace-continuations"
 component = "pi-goal"
-repo = "djbclark/pi-goal"
+repo = "frdminc/pi-goal"
 branch = "pace-continuations"
 expected_head = "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
 intent = "pace pi-goal continuations with min interval, idle exponential backoff, and max idle self-pause (cost-driver fix)"
@@ -624,28 +624,28 @@ id = "paseo-archived-agent-message-resurrection"
 component = "paseo"
 repo = "getpaseo/paseo"
 pr = 11783
-expected_head = "cb66c573f1b3d8a5fe4ffe420c78a1a943cdb536"
+expected_head = "786671fa357cc7afbc82e5021ed5984f21a8fc08"
 intent = "prevent agent-to-agent sends from unarchiving archived agents (closes getpaseo/paseo#11780)"
 target = "desktop-build-12"
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/11783"
 trial_required = false
 order = 100
-notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6 (incl. 4635c6dbe) and verified by paseo-bot on Linux; registered as carried so Fork 13 and later rebases preserve all hunks."
+notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6 (incl. 4635c6dbe) and verified by paseo-bot on Linux; registered as carried so Fork 13 and later rebases preserve all hunks; rebased MERGEABLE on upstream/main 4f65e6b3c at 786671fa357cc7afbc82e5021ed5984f21a8fc08."
 
 [[pick]]
 id = "paseo-archived-agent-restore-rollback"
 component = "paseo"
 repo = "getpaseo/paseo"
 pr = 11907
-expected_head = "44af850d63e8ece97f54d6d7b18af59b83b213a2"
+expected_head = "901a45e4c9260ee26e4e767302188490444c88e7"
 intent = "fence archived-agent restore rollback and shutdown teardown (split-out subset of #11783 for #11780)"
 target = "desktop-build-12"
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/11907"
 trial_required = false
 order = 101
-notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6; registered as carried alongside paseo-archived-agent-message-resurrection."
+notes = "2026-12-10 Fork 13 audit: already 100% carried in Fork 12 a36f15fb6; registered as carried alongside paseo-archived-agent-message-resurrection; rebased MERGEABLE on upstream/main 4f65e6b3c at 901a45e4c9260ee26e4e767302188490444c88e7."
 
 [[pick]]
 id = "paseo-workspace-pin-prune-grouping"
@@ -758,16 +758,16 @@ notes = "2026-12-10 Fork 13 carried PR https://github.com/frdminc/paseo/pull/22 
 [[pick]]
 id = "paseo-title-source-lock-hooks"
 component = "paseo"
-repo = "frdminc/paseo"
-branch = "restore-title-source-11782"
-expected_head = "fc4fb4156f96b03431f531cc8143e24beac5d4c0"
+repo = "getpaseo/paseo"
+pr = 11782
+expected_head = "e4199dcba51584215bdd9b26ec0a475ba2310895"
 intent = "lock user-set titles, retain nameHistory, and emit agent.update.after/workspace.update.after title hooks"
 targets = ["desktop-build-13", "android-build-13"]
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/11782"
 trial_required = false
 order = 120
-notes = "2026-12-10 Fork 13 audit: silently lapsed in Fork 10; restored onto v0.20.3 on frdminc/paseo:restore-title-source-11782 @ fc4fb4156f96b03431f531cc8143e24beac5d4c0 (adversary PASS, operator A2 INCLUDE; relates to Discussion #11626)."
+notes = "2026-12-10 Fork 13 audit: silently lapsed in Fork 10; restored onto v0.20.3 on frdminc/paseo:restore-title-source-11782 @ fc4fb4156f96b03431f531cc8143e24beac5d4c0 (adversary PASS, operator A2 INCLUDE; relates to Discussion #11626) | rebased upstream PR #11782 MERGEABLE on upstream/main 4f65e6b3c at e4199dcba51584215bdd9b26ec0a475ba2310895 (incl. worktreeManagerPluginId fix)."
 
 [[pick]]
 id = "paseo-git-plugin-install-ref"
@@ -786,16 +786,16 @@ notes = "2026-12-10 Fork 13 audit: restored onto v0.20.3 on frdminc/paseo:restor
 [[pick]]
 id = "paseo-unistyles-3-8-0"
 component = "paseo"
-repo = "frdminc/paseo"
-branch = "restore-unistyles-12796"
-expected_head = "701328fb083b8f2403c39d3ebd9f6b9c635ebd17"
+repo = "getpaseo/paseo"
+pr = 12796
+expected_head = "3f1276bd686815025b6c2b53377faa4b13a9735d"
 intent = "upgrade react-native-unistyles to 3.8.0 across desktop, Android, and Nix lockfiles"
 targets = ["desktop-build-13", "android-build-13"]
 status = "carried"
 upstream = "https://github.com/getpaseo/paseo/pull/12796"
 trial_required = false
 order = 122
-notes = "2026-12-10 Fork 13 audit: restored onto v0.20.3 on frdminc/paseo:restore-unistyles-12796 @ 701328fb083b8f2403c39d3ebd9f6b9c635ebd17 (adversary PASS, operator A2 INCLUDE)."
+notes = "2026-12-10 Fork 13 audit: restored onto v0.20.3 on frdminc/paseo:restore-unistyles-12796 @ 701328fb083b8f2403c39d3ebd9f6b9c635ebd17 (adversary PASS, operator A2 INCLUDE) | rebased upstream PR #12796 MERGEABLE on upstream/main 4f65e6b3c at 3f1276bd686815025b6c2b53377faa4b13a9735d (incl. toolbar.tsx fix)."
 
 [[pick]]
 id = "paseo-mcp-sourceless-queue-guidance"
@@ -880,3 +880,17 @@ upstream = "https://github.com/getpaseo/paseo/pull/7817"
 trial_required = false
 order = 135
 notes = "2026-12-10 Fork 13 audit: operator A3 INCLUDE (dev-home skill pin alongside #8542)."
+
+[[pick]]
+id = "paseo-client-terminal-subscriptions-12946"
+component = "paseo"
+repo = "getpaseo/paseo"
+pr = 12946
+expected_head = "16f7fc40b25dfe024089a45be6b632efaea01846"
+intent = "preserve client terminal subscriptions across disconnects (fixes getpaseo/paseo#11562)"
+targets = ["desktop-build-13", "android-build-13"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/12946"
+trial_required = false
+order = 136
+notes = "2026-12-10: Option A client terminal-disconnect fix (frdminc:fix/client-terminal-subscriptions-11562 @ 16f7fc40b25dfe024089a45be6b632efaea01846, MERGEABLE on upstream/main 4f65e6b3c); carried in Fork 13 via 502cf935b + c8d6950f6 + 899c1c2a0."

@@ -57,7 +57,8 @@ bin/ade-fork-picks check-upstream [--component C] [--json]
 `git cherry-pick -x`.
 
 - Refuses (exit 1, nothing changed) when WT is a dirty tree (untracked files count), is mid merge, rebase,
-  cherry-pick, revert or bisect, has a detached HEAD, or is a primary checkout rather than a linked worktree.
+  cherry-pick, revert or bisect, has a detached HEAD, or is an unclaimed primary checkout rather than a linked worktree
+  or actively claimed CoW pasture (`ade_claims`).
 - Fetches each entry's commit, branch or PR head from its repo with `git -C WT fetch` (timeout 600), into WT's object
   store only; no ref is created. Everything (each entry and the component's upstream tip) is fetched and every `expected_head` is checked before any commit is applied.
 - A **branch or PR entry** means the commits on its tip that are not on WT's HEAD (`HEAD..tip`, oldest first, merge
@@ -97,8 +98,8 @@ bin/ade-fork-picks check-upstream [--component C] [--json]
 
 **mark**: edits one entry's `status` line in the registry (a line-level edit; comments, order and other lines are
 untouched; `--note` appends to `notes`; control, format and line-separator characters are refused). The result is re-parsed and compared so nothing else can change. It refuses
-(exit 1) when the registry's repository checkout is a primary checkout, or the file is not in a git work tree: edit in
-a worktree and go through a PR (AGENTS.md order 9). The write is atomic (temp file beside, then `os.replace`).
+(exit 1) when the registry's repository checkout is an unclaimed primary checkout, or the file is not in a git work tree: edit in
+a linked worktree or actively claimed CoW pasture and go through a PR (AGENTS.md order 9). The write is atomic (temp file beside, then `os.replace`).
 
 **check-upstream**: read-only towards the registry. For each active entry:
 
@@ -137,7 +138,7 @@ reports; dropping an entry is `mark ID --status dropped|upstreamed` in a worktre
 
 Argv lists only (no `shell=True`); every network command has a timeout (600 s); `GIT_TERMINAL_PROMPT=0` and no
 credential in a registry URL; fetch only, never push; the registry is changed only by `mark`, atomically, and only in a
-linked worktree; `apply` only into a clean linked worktree on a branch; no `git stash`.
+linked worktree or actively claimed CoW pasture; `apply` only into a clean linked worktree or claimed CoW pasture on a branch; no `git stash`.
 
 Tests: `tests/test_ade_fork_picks.py` (temp git repos mapped to the GitHub URLs with `url.<path>.insteadOf`; `gh`
 stubbed; no network).
