@@ -1426,7 +1426,7 @@ def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypa
 
     def with_live_workspace(*args, **kwargs):
         rows = original_native(*args, **kwargs)
-        if args == ('agent', 'ls', '-a', '-g'):
+        if args == ('agent', 'ls', '-g'):
             return [{**row, 'workspaceId': successor_workspace} if row['id'] == SUCC else row for row in rows]
         return rows
 
@@ -1447,6 +1447,15 @@ def test_finish_reports_live_successor_location_and_refreshes_it(setup, monkeypa
     native.workspaces.pop()
     assert service.finish(path)['successor_location']['status'] == 'unverified'
     assert json.loads(path.read_text())['successor_location']['workspace_name'] is None
+
+    def hostname_unavailable():
+        raise OSError('hostname unavailable')
+
+    monkeypatch.setattr(ss.socket, 'gethostname', hostname_unavailable)
+    result = service.finish(path)
+    assert result['status'] == 'archived'
+    assert result['successor_location']['status'] == 'unverified'
+    assert result['successor_location']['computer'] is None
     assert native.archived == 1
 
 

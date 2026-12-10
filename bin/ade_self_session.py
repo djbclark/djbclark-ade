@@ -4747,34 +4747,35 @@ class Service:
 
     def live_successor_location(self, successor):
         """Read the successor's current position from the daemon that is finishing the handoff."""
-        host = socket.gethostname().partition('.')[0]
-        unknown = {'status': 'unverified', 'computer': host or None, 'workspace_name': None,
-                   'workspace_id': None, 'window_name': None, 'tab_name': None}
+        location = {'status': 'unverified', 'computer': None, 'workspace_name': None,
+                    'workspace_id': None, 'window_name': None, 'tab_name': None}
         try:
+            host = socket.gethostname().partition('.')[0]
+            location['computer'] = host or None
             agent = self.inspect(successor)
             if agent.get('Archived') is not False or agent.get('Status') not in ('running', 'idle'):
-                return unknown
-            rows = self.native('agent', 'ls', '-a', '-g')
+                return location
+            rows = self.native('agent', 'ls', '-g')
             if not isinstance(rows, list):
-                return unknown
+                return location
             matches = [row for row in rows if isinstance(row, dict) and row.get('id') == successor]
             if len(matches) != 1:
-                return unknown
+                return location
             workspace_id = workspace_ident(matches[0].get('workspaceId'))
             workspaces = self.native('workspace', 'ls')
             if not isinstance(workspaces, list):
-                return unknown
+                return location
             matches = [row for row in workspaces if isinstance(row, dict) and row.get('workspaceId') == workspace_id]
             if len(matches) != 1:
-                return unknown
+                return location
             name, tab = matches[0].get('name'), agent.get('Name')
             if not all(isinstance(value, str) and value.strip() for value in (host, name, tab)):
-                return unknown
+                return location
             # Paseo exposes the workspace as its window. Report both labels explicitly.
             return {'status': 'verified', 'computer': host, 'workspace_name': name,
                     'workspace_id': workspace_id, 'window_name': name, 'tab_name': tab}
         except (OSError, SessionError):
-            return unknown
+            return location
 
     def record_successor_location(self, record, target):
         location = self.live_successor_location(record['successor'])
