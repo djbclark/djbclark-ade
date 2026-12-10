@@ -232,7 +232,11 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    ack proves delivery. For sourceless notices, `sent` or `completed` confirms delivery at the transport.
    Answer a peer in its own inbox. Record the original message and ACK deadline. On expiry, reconcile receipts
    and inspect the recipient. At most one short queued reminder may refer to the original message if the
-   recipient is idle and has no pending card. Keep the original queued while the recipient is running.
+   recipient is idle and has no pending card. While the recipient runs, Class 3 acks/telemetry stay queued until idle,
+   whereas aged Class 1 (`120 s`) and Class 2 (`240–300 s`, batched) requests promote only to cooperative
+   tool-boundary soft steer (or ADE's `PostToolUse` doorbell on non-steerable providers, never destructive
+   `session.interrupt()`) when no pending card or `ade.nosteer_until` lease holds (`2026-12-10`,
+   [the messaging policy](docs/messaging-architecture.md); pending daemon/hook implementation — until live, queued sends remain queued).
    Route a 30-minute operator-facing SLA breach to the standing watcher first. Local control exceptions,
    permission boundaries and retry details are in [the messaging policy](docs/messaging-architecture.md)
    and [orchestration practices, section 5a](docs/orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09).

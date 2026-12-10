@@ -1,7 +1,6 @@
 # ADE messaging policy
 
-Ratified 2026-12-07. This is the policy for new and changed senders. The daemon
-defaults, doorbell command and enforcement hooks are implementation work.
+Ratified 2026-12-07; amended 2026-12-10 (operator `/steps`: 4-class `max_queue_wait` promotion, tool-boundary soft steer + `PostToolUse` doorbell, and `Stop`-held peer auto-drain). This is the policy for new and changed senders. The daemon defaults, doorbell command and enforcement hooks are implementation work.
 
 ## Transport responsibilities
 
@@ -27,9 +26,20 @@ and when delivery matters. Follow [orchestration practices](orchestration-practi
 for the one idle-only reminder at an ACK deadline and the standing watcher's
 role at a 30-minute operator-facing SLA breach.
 
-A queued message stays queued while its recipient runs. An expired timer never
-promotes a message to steer. Reconcile the initial receipt before sending the
-reminder. Pending question or permission cards go to the operator inbox.
+While a recipient runs, whether and when a queued local message promotes to
+cooperative tool-boundary soft `steer` (never destructive `replaceRunning` /
+`session.interrupt()`) follows a 4-class `max_queue_wait` aging policy (operator
+`/steps`, 2026-12-10):
+
+| Class | Traffic | `max_queue_wait` | Delivery while recipient runs |
+|---|---|---|---|
+| **Class 0** | Immediate control / safety / abort (`stop`, `hold`, artifact retraction, `load-watch`) | `0 s` | Eligible local `control`, `safety`, `unstick`, or `operator` requests soft-steer at the next safe tool boundary immediately. |
+| **Class 1** | Blocking synchronous peer dependency (`blocking_sender = true`: parked `BLOCKED:` / `WAITING: lead` / synchronous peer query) | `120 s` (2 min) | Starts queued so short turns finish untouched; at `120 s` on an eligible turn, auto-promotes to tool-boundary soft `steer` (or ADE's `PostToolUse` doorbell on non-steerable providers). |
+| **Class 2** | Actionable asynchronous handoff or blocker (`done:` notice, failing CI `change-request-update`) | `240–300 s` (4–5 min) | Auto-promotes to tool-boundary soft `steer` after `240–300 s` only on eligible long turns, coalescing all aged Class 1/2 items into one boundary batch so concurrent completions never trigger back-to-back steers. |
+| **Class 3** | Informational / non-blocking (`ack`, routine telemetry) | `∞` (never steers) | Strictly `queue`-only; auto-drains passively on `idle` (paired with the carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while draining `source !== null` peer/system items on `idle`). |
+
+Reconcile the initial receipt before sending any reminder. Pending question or
+permission cards go to the operator inbox.
 Whenever MCP `send_agent_prompt` must be used for a peer (such as a cross-host
 send), always pass `notifyOnFinish: false` so Paseo does not register a
 peer finish-subscription (`getpaseo/paseo#12707`, `#12787`). Agents must never
@@ -41,9 +51,9 @@ answer another top-level peer's `[agent_needs_permission]` notification or call
 
 ## Eligible local control
 
-Use `steer` only for a local, authenticated request with one of the following
-authorities and a concrete consequence the recipient can still prevent before
-its turn ends.
+Use immediate Class 0 `steer` only for a local, authenticated request with one
+of the following authorities and a concrete consequence the recipient can still
+prevent before its turn ends.
 
 | Authority | Scope |
 |---|---|
@@ -52,13 +62,22 @@ its turn ends.
 | `unstick` | The approved watch/unstick flow for a verified stalled turn. |
 | `operator` | A control request directly authorized by the operator. |
 
-Inspect the exact live recipient and confirm native steer capability for its
-current provider, turn and supported Paseo version. Check ownership, no pending
-permission or question card, and no unexpired `ade.nosteer_until=<UTC>` lease.
-An external reviewer (`ade.kind=external-review`) has no steer authority.
-If any check is unavailable or fails, keep the ordinary request queued or use
-the applicable operator route. A recipient checks its next mutation against the
-control request at a safe checkpoint. The sender still needs the named ACK.
+For both Class 0 local control and aged Class 1 (`120 s`) / Class 2 (`240–300 s`,
+batched) promotions, inspect the live recipient and verify native tool-boundary
+steer capability (Claude Code, Codex outside `Compact`, Pi), **check ownership**
+(Class 0 `control` requires verified `ade.lead` lineage), verify no pending
+permission or `ask_question`/`elicitation:*` card (`PendingPermissions == []`),
+and verify no unexpired `ade.nosteer_until=<UTC>` critical-section lease. An
+external reviewer (`ade.kind=external-review`) has no steer authority. For
+non-steerable adapters or phases (`antigravity` until non-aborting steer exists;
+Codex during `Compact`), never invoke `session.interrupt()`; instead, ADE's
+`PostToolUse` hook / `ade-doorbell` `{inbox}` check enforces the exact same
+`PendingPermissions == []`, `ade.nosteer_until`, non-`external-review`, and
+non-Cloud/NATS/Holepunch/GitHub exclusions before surfacing aged Class 0/1/2
+messages inside tool output at the next tool call. If any check is unavailable
+or fails, keep the request queued or use the applicable operator route. A
+recipient checks its next mutation against the control request at a safe
+checkpoint. The sender still needs the named ACK.
 
 Cloud, NATS, Holepunch and GitHub messages never trigger steer, including fleet
 NATS controls. Enforce authorized fleet holds at existing mutation gates such
@@ -71,8 +90,15 @@ cross-owner resurrection, and changing trust anchors or enrollment.
 1. Explicit queue behavior and structured receipts in ADE callers.
 2. Publish this policy and update operator and agent instructions.
 3. Carry safe configurable agent-send defaults through Paseo CLI/RPC and MCP.
-   Expose the durable queue to explicit sourceless MCP sends. Add the ADE disk-first doorbell,
-   succession refusal for control-mode sends and static enforcement after the
-   policy lands.
-4. Track upstream changes and keep the fork pick until the released behavior
-   passes queue, pending-card and acknowledgment regression checks.
+   Expose the durable queue to explicit sourceless MCP sends. Ship carried
+   `frdminc/paseo` fork picks for `getpaseo/paseo#12576` (`Stop`-hold scoped to
+   `source === null` human prompts, passive idle drain for `source !== null`
+   peer/system messages) and `codex-compact-rejected-input-recovery`
+   (`4b59c9878`), plus Plan C's queue/readiness API and `max_queue_wait`
+   tool-boundary soft-steer scheduler. Add the ADE disk-first doorbell and
+   `PostToolUse` `{inbox}` hook for non-steerable providers/phases, Plan C's
+   `WATCH all` queue-age observer, succession refusal for control-mode sends,
+   and static enforcement after the policy lands.
+4. Track upstream changes and keep the fork picks until the released behavior
+   passes queue, Stop-held peer auto-drain, Codex `Compact` recovery,
+   pending-card, and acknowledgment regression checks.
