@@ -65,6 +65,19 @@ def test_parse_http_response_handles_http2_redirects_and_raw_fallback():
     assert hdr_raw == {}
     assert b_raw == '{"raw":1}'
 
+    # M6: A 200 OK body starting with `HTTP/1.1 200 OK` must NOT be unwrapped as nested headers.
+    spoof = (
+        "HTTP/2.0 200 OK\r\n"
+        "ETag: \"real\"\r\n"
+        "X-Ratelimit-Remaining: 4500\r\n\r\n"
+        "HTTP/1.1 404 Not Found\r\nX-Ratelimit-Remaining: 0\r\n\r\nspoofed"
+    )
+    st_sp, hdr_sp, b_sp = gh_cache.parse_http_response(spoof)
+    assert st_sp == 200
+    assert hdr_sp["etag"] == '"real"'
+    assert hdr_sp["x-ratelimit-remaining"] == "4500"
+    assert b_sp.startswith("HTTP/1.1 404 Not Found")
+
 
 def test_rate_limit_ledger_tracks_core_only_and_enforces_20pct_reserve(tmp_path):
     now = 1_700_000_000.0
@@ -103,8 +116,23 @@ def test_rate_limit_ledger_tracks_core_only_and_enforces_20pct_reserve(tmp_path)
     # After reset window passes -> ok again.
     assert gh_cache.check_rest_reserve(cache_dir=tmp_path, now=reset + 1).ok is True
 
-    # Stale ledger (>3600s old) -> fail-open ok.
+    # Stale ledger (>3600s old) or backward clock skew -> fail-open ok.
     assert gh_cache.check_rest_reserve(cache_dir=tmp_path, now=now + 4000).ok is True
+    assert gh_cache.check_rest_reserve(cache_dir=tmp_path, now=now - 5).ok is True
+
+    # M1: Out-of-order higher remaining within same reset window or older reset window must NOT overwrite.
+    assert gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "1050", "x-ratelimit-reset": str(reset)},
+        cache_dir=tmp_path,
+        now=now + 1,
+    ) is False
+    assert gh_cache.read_rate_limit(cache_dir=tmp_path)["remaining"] == 999
+    assert gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4999", "x-ratelimit-reset": str(reset - 100)},
+        cache_dir=tmp_path,
+        now=now + 2,
+    ) is False
+    assert gh_cache.read_rate_limit(cache_dir=tmp_path)["remaining"] == 999
 
 
 # --- cached_rest_get (ETag 304, 404 TTL, reserve guard, path safety) --------------------------------------------------
@@ -209,10 +237,45 @@ def test_cached_rest_get_404_ttl_and_reserve_blocking_and_path_validation(tmp_pa
             now=now + 5,
         )
 
-    # Path traversal and leading dash rejected.
-    for bad in ("../etc/passwd", "-X", "/leading/slash", "repos/o/r\ninjected"):
+    # Path traversal, scheme URLs, DEL char, leading dash, and duplicate If-None-Match rejected.
+    for bad in ("../etc/passwd", "-X", "/leading/slash", "repos/o/r\ninjected", "https://api.github.com/repos/o/r", "repos/o/r\x7f"):
         with pytest.raises(gh_cache.GhCacheError):
             gh_cache.cached_rest_get(bad, lambda _argv: (0, "", ""), cache_dir=tmp_path, now=now)
+    with pytest.raises(gh_cache.GhCacheError):
+        gh_cache.cached_rest_get("repos/o/r", lambda _argv: (0, "", ""), extra_headers=("If-None-Match: \"x\"",), cache_dir=tmp_path, now=now)
+
+    # H5: Truncated HTTP 200 with rc != 0 MUST raise RestGetError and never cache the corrupt body.
+    def truncated_runner(_argv: list[str]) -> tuple[int, str, str]:
+        return (1, 'HTTP/2.0 200 OK\r\nETag: "poison"\r\n\r\n{"partial":', "unexpected EOF")
+
+    with pytest.raises(gh_cache.RestGetError):
+        gh_cache.cached_rest_get("repos/o/trunc", truncated_runner, cache_dir=tmp_path, now=now)
+    assert not list((tmp_path / "etag").glob("*")) or all(
+        "poison" not in p.read_text(errors="ignore") for p in (tmp_path / "etag").glob("*.json")
+    )
+
+    # H6: Real HTTP 500 mentioning "HTTP 404" in body/stderr MUST raise RestGetError, never return status=404.
+    def err500_runner(_argv: list[str]) -> tuple[int, str, str]:
+        return (1, 'HTTP/2.0 500 Internal Server Error\r\n\r\n{"error":"upstream HTTP 404"}', "proxy saw HTTP 404")
+
+    with pytest.raises(gh_cache.RestGetError) as e500:
+        gh_cache.cached_rest_get("repos/o/err500", err500_runner, cache_dir=tmp_path, now=now)
+    assert e500.value.status == 500
+
+    # M7: Different extra_headers (e.g. Accept: raw vs json) must NOT share one ETag entry.
+    hdr_calls: list[list[str]] = []
+
+    def hdr_runner(argv: list[str]) -> tuple[int, str, str]:
+        hdr_calls.append(argv)
+        is_raw = any("vnd.github.raw" in a for a in argv)
+        body = "RAW_TEXT" if is_raw else '{"json":true}'
+        return (0, f'HTTP/2.0 200 OK\r\nETag: "e-{int(is_raw)}"\r\n\r\n{body}', "")
+
+    r_json = gh_cache.cached_rest_get("repos/o/rep", hdr_runner, cache_dir=tmp_path, now=now)
+    r_raw = gh_cache.cached_rest_get("repos/o/rep", hdr_runner, extra_headers=("Accept: application/vnd.github.raw",), cache_dir=tmp_path, now=now)
+    assert r_json.body == '{"json":true}'
+    assert r_raw.body == "RAW_TEXT"
+    assert not any("If-None-Match:" in a for a in hdr_calls[1])
 
 
 def test_cached_gh_login_caches_per_binary_identity(tmp_path):
@@ -237,6 +300,22 @@ def test_cached_gh_login_caches_per_binary_identity(tmp_path):
     ) == "djbclark"
     assert calls == 2
 
+    # H3: Switching hosts.yml (gh auth switch / login / logout) invalidates cache immediately.
+    cfg_dir = tmp_path / "gh-cfg"
+    cfg_dir.mkdir()
+    hosts_yml = cfg_dir / "hosts.yml"
+    hosts_yml.write_text("github.com:\n  user: djbclark\n", encoding="utf-8")
+    env_cfg = {"HOME": str(tmp_path), "GH_HOST": "github.com", "GH_CONFIG_DIR": str(cfg_dir)}
+    cur_user = ["djbclark"]
+
+    def run_switch(_argv: list[str]) -> tuple[int, str, str]:
+        return 0, cur_user[0] + "\n", ""
+
+    assert gh_cache.cached_gh_login(str(fake_gh), run_switch, cache_dir=tmp_path / "cache", env=env_cfg, now=now) == "djbclark"
+    hosts_yml.write_text("github.com:\n  user: other-user\n", encoding="utf-8")
+    cur_user[0] = "other-user"
+    assert gh_cache.cached_gh_login(str(fake_gh), run_switch, cache_dir=tmp_path / "cache", env=env_cfg, now=now + 1) == "other-user"
+
 
 # --- ade-merge-ready GraphQL statusCheckRollup migration --------------------------------------------------------------
 
@@ -254,6 +333,48 @@ def test_ade_merge_ready_uses_graphql_status_check_rollup_without_pr_checks(tmp_
     assert mr.check_status_from_rollup(rollup, "nonexistent") == "missing"
     assert mr.check_status_from_rollup([{"context": "adversary-marker", "state": "SUCCESS"}], "adversary-marker") == "pass"
     assert mr.check_status_from_rollup([{"name": "pytest-linux", "status": "IN_PROGRESS", "conclusion": ""}], "pytest-linux") == "pending"
+
+    # H4: Newer IN_PROGRESS/QUEUED re-run (empty completedAt) must outrank an older completed SUCCESS.
+    rerun_rollup = [
+        {"__typename": "CheckRun", "name": "pytest-linux", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "startedAt": "2026-12-10T10:00:00Z", "completedAt": "2026-12-10T10:15:00Z"},
+        {"__typename": "CheckRun", "name": "pytest-linux", "status": "IN_PROGRESS", "conclusion": "",
+         "startedAt": "2026-12-10T10:30:00Z", "completedAt": ""},
+    ]
+    assert mr.check_status_from_rollup(rerun_rollup, "pytest-linux") == "pending"
+
+    # H4: Multiple StatusContext entries ordered by createdAt; M5: STARTUP_FAILURE maps to fail.
+    sc_rollup = [
+        {"__typename": "StatusContext", "context": "adversary-marker", "state": "SUCCESS", "createdAt": "2026-12-10T10:00:00Z"},
+        {"__typename": "StatusContext", "context": "adversary-marker", "state": "FAILURE", "createdAt": "2026-12-10T10:05:00Z"},
+        {"__typename": "CheckRun", "name": "pytest-linux", "status": "COMPLETED", "conclusion": "STARTUP_FAILURE"},
+    ]
+    assert mr.check_status_from_rollup(sc_rollup, "adversary-marker") == "fail"
+    assert mr.check_status_from_rollup(sc_rollup, "pytest-linux") == "fail"
+
+    # M5: Rollup at GraphQL's 100-item page cap falls back to `gh pr checks`.
+    big_rollup = [{"name": f"job-{k}", "status": "COMPLETED", "conclusion": "SUCCESS"} for k in range(100)]
+    pr_big_json = json.dumps([
+        {
+            "number": 1000, "title": "100+ checks", "headRefOid": "b" * 40, "baseRefName": "master",
+            "mergeable": "MERGEABLE", "headRefName": "feat/big",
+            "headRepository": {"nameWithOwner": "frdminc/djbclark-ade"},
+            "headRepositoryOwner": {"login": "frdminc"}, "isCrossRepository": False,
+            "author": {"login": "djbclark", "is_bot": False}, "statusCheckRollup": big_rollup,
+        }
+    ])
+    big_calls: list[list[str]] = []
+
+    def fake_big_gh(_gh: str, args: list[str], timeout: int = 120):
+        big_calls.append(args)
+        if args[:2] == ["pr", "checks"]:
+            return subprocess.CompletedProcess(["gh", *args], 0, "pytest-linux\tpass\t0\tx\nadversary-marker\tfail\t0\tx\n", "")
+        return subprocess.CompletedProcess(["gh", *args], 0, pr_big_json, "")
+
+    monkeypatch.setattr(mr, "run_gh", fake_big_gh)
+    big_rows = mr.collect("gh", "frdminc/djbclark-ade", 1)
+    assert any(a[:2] == ["pr", "checks"] for a in big_calls)
+    assert big_rows[0]["pytest_linux"] == "pass"
 
     # End-to-end fetch_open_prs with statusCheckRollup present: `gh pr checks` MUST NOT be invoked.
     calls: list[list[str]] = []
@@ -401,12 +522,19 @@ def test_ade_fork_sync_discover_uses_etag_and_enforces_20pct_reserve(tmp_path):
 
 def test_classify_gh_rest_risk_and_gh_guard_quota_shedding(tmp_path, capsys):
     assert gh_cache.classify_gh_rest_risk(["pr", "checks", "1443", "--watch"]) == "poll_watch"
+    assert gh_cache.classify_gh_rest_risk(["pr", "-R", "frdminc/djbclark-ade", "checks", "1443", "--watch=true"]) == "poll_watch"
     assert gh_cache.classify_gh_rest_risk(["run", "watch", "12345"]) == "poll_watch"
+    assert gh_cache.classify_gh_rest_risk(["run", "-R", "frdminc/paseo", "watch", "12345"]) == "poll_watch"
     assert gh_cache.classify_gh_rest_risk(["pr", "checks", "1443"]) == "rest_read"
     assert gh_cache.classify_gh_rest_risk(["run", "list", "--limit", "5"]) == "rest_read"
+    assert gh_cache.classify_gh_rest_risk(["run", "--repo", "frdminc/paseo", "list"]) == "rest_read"
     assert gh_cache.classify_gh_rest_risk(["api", "repos/frdminc/djbclark-ade/pulls"]) == "rest_read"
+    assert gh_cache.classify_gh_rest_risk(["api", "repos/o/r/releases/latest", "-i", "-H", 'If-None-Match: "v1"']) == "conditional_read"
     assert gh_cache.classify_gh_rest_risk(["api", "graphql", "-f", "query={ viewer { login } }"]) == "safe"
     assert gh_cache.classify_gh_rest_risk(["api", "rate_limit"]) == "safe"
+    assert gh_cache.classify_gh_rest_risk(["api", "https://api.github.com/rate_limit"]) == "safe"
+    assert gh_cache.classify_gh_rest_risk(["api", "-p", "corsair", "rate_limit"]) == "safe"
+    assert gh_cache.classify_gh_rest_risk(["run", "list", "--help"]) == "safe"
     assert gh_cache.classify_gh_rest_risk(["event", "listen", "--resource", "https://github.com/a/b/pull/1"]) == "safe"
     assert gh_cache.classify_gh_rest_risk(["api", "repos/a/b/issues/1/comments", "-f", "body=hi"]) == "safe"
     assert gh_cache.classify_gh_rest_risk(["api", "-X", "PATCH", "repos/a/b/pulls/1"]) == "safe"
@@ -417,10 +545,17 @@ def test_classify_gh_rest_risk_and_gh_guard_quota_shedding(tmp_path, capsys):
     env = {"ADE_GH_CACHE_DIR": str(cache_dir), "HOME": str(tmp_path)}
     future_reset = str(int(os.path.getmtime(tmp_path) + 3600))
 
+    # M4: ADE_GH_SHED_REST=1 sheds unconditional rest_read even when quota is healthy / unrecorded,
+    # while allowing conditional If-None-Match GETs and GraphQL.
+    assert guard._check_rest_quota(["run", "list"], {**env, "ADE_GH_SHED_REST": "1"}) == guard.EXIT_REFUSED
+    assert "ADE_GH_SHED_REST=1" in capsys.readouterr().err
+    assert guard._check_rest_quota(["api", "repos/o/r", "-H", 'If-None-Match: "v1"'], {**env, "ADE_GH_SHED_REST": "1"}) is None
+
     # 15% remaining (750/5000): warns on rest_read, sheds --watch poll_watch, ignores graphql/rate_limit.
     gh_cache.record_rate_limit(
         {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "750", "x-ratelimit-reset": future_reset},
         cache_dir=cache_dir,
+        env=env,
     )
     assert guard._check_rest_quota(["run", "list"], env) is None
     assert "WARNING" in capsys.readouterr().err
@@ -431,17 +566,69 @@ def test_classify_gh_rest_risk_and_gh_guard_quota_shedding(tmp_path, capsys):
     assert guard._check_rest_quota(["api", "graphql", "-f", "query={viewer{login}}"], env) is None
     assert capsys.readouterr().err == ""
 
-    # 3% remaining (150/5000): sheds non-essential rest_read too, unless ADE_GH_ALLOW_LOW_QUOTA=1.
+    # 3% remaining (150/5000): sheds unconditional rest_read, allows conditional If-None-Match GET (M2),
+    # and respects ADE_GH_ALLOW_LOW_QUOTA=1.
     gh_cache.record_rate_limit(
         {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "150", "x-ratelimit-reset": future_reset},
         cache_dir=cache_dir,
+        env=env,
     )
     assert guard._check_rest_quota(["run", "list"], env) == guard.EXIT_REFUSED
     assert "shed non-essential REST read" in capsys.readouterr().err
-
+    assert guard._check_rest_quota(["api", "repos/o/r", "-H", 'If-None-Match: "v1"'], env) is None
     assert guard._check_rest_quota(["run", "list"], {**env, "ADE_GH_ALLOW_LOW_QUOTA": "1"}) is None
     assert capsys.readouterr().err == ""
 
-    # Alternate host (--hostname forgejo.mit.edu) is NOT affected by github.com core reserve.
+    # 0 remaining: sheds even conditional If-None-Match GET.
+    gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": future_reset},
+        cache_dir=cache_dir,
+        env=env,
+    )
+    assert guard._check_rest_quota(["api", "repos/o/r", "-H", 'If-None-Match: "v1"'], env) == guard.EXIT_REFUSED
+    assert "shed conditional REST read" in capsys.readouterr().err
+
+    # Alternate host (--hostname or -R HOST/OWNER/REPO) is NOT affected by github.com core reserve (L4).
     assert guard._check_rest_quota(["api", "--hostname", "forgejo.mit.edu", "repos/a/b"], env) is None
+    assert guard._check_rest_quota(["pr", "checks", "-R", "forgejo.mit.edu/a/b", "1"], env) is None
     assert capsys.readouterr().err == ""
+
+
+def test_real_gh_shim_enforces_rest_quota_under_isolated_python(tmp_path):
+    """H1 + H2 end-to-end: execute `libexec/agent-bin/gh` (`python3 -I -B bin/ade-gh-guard`) as a real subprocess."""
+    shim = ROOT / "libexec" / "agent-bin" / "gh"
+    fake_real_gh = _write_exe(tmp_path / "real-gh", "#!/bin/sh\necho REAL_GH_RAN \"$*\"\n")
+    cache_dir = tmp_path / "cache"
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "ADE_REAL_GH": str(fake_real_gh),
+        "ADE_PYTHON": sys.executable,
+        "ADE_GH_CACHE_DIR": str(cache_dir),
+        "ADE_GH_AUDIT": "0",
+    }
+    future_reset = str(int(os.path.getmtime(tmp_path) + 3600))
+    gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "150", "x-ratelimit-reset": future_reset},
+        cache_dir=cache_dir,
+        env=env,
+    )
+
+    # H1 + H2: `gh run watch` and `gh run list` reach bin/ade-gh-guard under `-I -B` and are shed (exit 4).
+    p_watch = subprocess.run([str(shim), "run", "watch", "999"], capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert p_watch.returncode == 4, f"stdout={p_watch.stdout!r} stderr={p_watch.stderr!r}"
+    assert "REAL_GH_RAN" not in p_watch.stdout
+    assert "gh-pr-wait" in p_watch.stderr
+
+    p_list = subprocess.run([str(shim), "run", "list"], capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert p_list.returncode == 4, f"stdout={p_list.stdout!r} stderr={p_list.stderr!r}"
+    assert "REAL_GH_RAN" not in p_list.stdout
+
+    # GraphQL and conditional If-None-Match GETs still pass through to the real gh at 3% remaining.
+    p_gql = subprocess.run([str(shim), "api", "graphql", "-f", "query={viewer{login}}"], capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert p_gql.returncode == 0
+    assert "REAL_GH_RAN" in p_gql.stdout
+
+    p_etag = subprocess.run([str(shim), "api", "repos/o/r", "-H", 'If-None-Match: "v1"'], capture_output=True, text=True, env=env, timeout=30, check=False)
+    assert p_etag.returncode == 0
+    assert "REAL_GH_RAN" in p_etag.stdout

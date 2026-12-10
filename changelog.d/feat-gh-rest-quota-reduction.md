@@ -5,6 +5,6 @@
 
 ### Changed
 
-- Migrated `bin/ade-merge-ready` `collect` to read check statuses from GraphQL `statusCheckRollup` (eliminating per-PR `gh pr checks` REST calls) and cached `gh_login` for 24h (#1448)
+- Migrated `bin/ade-merge-ready` `collect` to read check statuses from GraphQL `statusCheckRollup` (eliminating per-PR `gh pr checks` REST calls, with `>=100`-entry fallback) while keeping `approve-post` login checks live (#1448)
 - Wired ETag/`If-None-Match` conditional GETs (and 5-min 404 caching) into `bin/review_bots.py` (`fetch_override_text`) and ETag + 20% REST-core reserve guard into `bin/ade_fork_sync.py` (`discover`) (#1448)
-- Added fail-open REST-core quota warnings (<20%) and non-essential polling/REST-read shedding (`--watch` <20%, `rest_read` <5% or `ADE_GH_SHED_REST=1`; never blocking GraphQL, `rate_limit`, `gh event`, or writes) to `bin/ade-gh-guard` (#1448)
+- Added fail-open REST-core quota warnings (<20%) and non-essential polling/REST-read shedding (`--watch` <20%, unconditional `rest_read` <5% or `ADE_GH_SHED_REST=1`, conditional `If-None-Match` only at 0; never blocking GraphQL, `rate_limit`, `gh event`, `--help`, or writes) to `bin/ade-gh-guard` and `libexec/agent-bin/gh` (#1448)
