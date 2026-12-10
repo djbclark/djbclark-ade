@@ -229,6 +229,44 @@ def check_status(lines: str, name: str) -> str:
     return "missing"
 
 
+def check_status_from_rollup(rollup: Any, name: str) -> str:
+    """Extract a check's status (`pass`/`fail`/`pending`/`missing`) from GraphQL `statusCheckRollup`."""
+    if not isinstance(rollup, list):
+        return "missing"
+    matches: list[dict[str, Any]] = []
+    for entry in rollup:
+        if not isinstance(entry, dict):
+            continue
+        entry_name = entry.get("name") if isinstance(entry.get("name"), str) else entry.get("context")
+        if entry_name == name:
+            matches.append(entry)
+    if not matches:
+        return "missing"
+    # Prefer the latest entry when multiple CheckRuns share a name (e.g. after a re-run).
+    def _sort_key(item: dict[str, Any]) -> tuple[str, str]:
+        return (str(item.get("completedAt") or ""), str(item.get("startedAt") or ""))
+
+    latest = max(matches, key=_sort_key) if any(m.get("completedAt") or m.get("startedAt") for m in matches) else matches[-1]
+    if "context" in latest and "name" not in latest:
+        st = str(latest.get("state") or "").upper()
+        if st == "SUCCESS":
+            return "pass"
+        if st in ("FAILURE", "ERROR"):
+            return "fail"
+        return "pending" if st else "missing"
+    status = str(latest.get("status") or "").upper()
+    conclusion = str(latest.get("conclusion") or "").upper()
+    if status and status != "COMPLETED":
+        return "pending"
+    if conclusion == "SUCCESS":
+        return "pass"
+    if conclusion in ("FAILURE", "CANCELLED", "CANCELED", "TIMED_OUT", "ACTION_REQUIRED"):
+        return "fail"
+    if conclusion in ("SKIPPED", "NEUTRAL", "STALE"):
+        return conclusion.lower()
+    return "pending" if status else "missing"
+
+
 def classify(
     *,
     mergeable: str | None,
@@ -328,7 +366,7 @@ def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
             "500",
             "--json",
             "number,title,headRefOid,baseRefName,mergeable,headRefName,"
-            "headRepository,headRepositoryOwner,isCrossRepository,author",
+            "headRepository,headRepositoryOwner,isCrossRepository,author,statusCheckRollup",
         ],
     )
     if listing.returncode != 0:
@@ -357,11 +395,16 @@ def collect(gh: str, repo: str, min_n: int) -> list[dict[str, Any]]:
             author = auth.strip()
         # `gh` marks an App or bot author with `is_bot` (login `app/<slug>`); only a human `User` can be the operator.
         owner_pr = is_trusted_owner_login(author) and not (isinstance(auth, dict) and auth.get("is_bot"))
-        checks = run_gh(gh, ["pr", "checks", str(n), "--repo", repo])
-        # gh pr checks exits 1 when any check failed; stdout still usable
-        check_text = checks.stdout or ""
-        tests = check_status(check_text, "pytest-linux")
-        adv = check_status(check_text, "adversary-marker")
+        if isinstance(p.get("statusCheckRollup"), list):
+            # GraphQL `statusCheckRollup` rides the single `gh pr list` query (0 REST calls per PR).
+            tests = check_status_from_rollup(p["statusCheckRollup"], "pytest-linux")
+            adv = check_status_from_rollup(p["statusCheckRollup"], "adversary-marker")
+        else:
+            checks = run_gh(gh, ["pr", "checks", str(n), "--repo", repo])
+            # gh pr checks exits 1 when any check failed; stdout still usable
+            check_text = checks.stdout or ""
+            tests = check_status(check_text, "pytest-linux")
+            adv = check_status(check_text, "adversary-marker")
 
         # Attribution lives in adversary-marker (bin/adversary_marker.py decide),
         # not in an unfiltered body/comment scan. A raw same-head APPROVE from an
@@ -655,13 +698,14 @@ def select_approve_rows(
 
 
 def gh_login(gh: str) -> str:
-    p = run_gh(gh, ["api", "user", "-q", ".login"], timeout=30)
-    if p.returncode != 0:
-        raise RuntimeError(f"gh api user failed: {(p.stderr or p.stdout).strip()}")
-    login = (p.stdout or "").strip()
-    if not login:
-        raise RuntimeError("gh api user returned empty login")
-    return login
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ade_gh_cache  # noqa: PLC0415
+
+    def _raw_runner(argv: list[str]) -> tuple[int, str, str]:
+        p = run_gh(gh, argv, timeout=30)
+        return p.returncode, p.stdout or "", p.stderr or ""
+
+    return ade_gh_cache.cached_gh_login(gh_bin=gh, runner=_raw_runner)
 
 
 def _approve_marker(head: str) -> str:

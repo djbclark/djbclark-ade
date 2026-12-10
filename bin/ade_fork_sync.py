@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Protocol
 
 from ade_forks import load_policy
@@ -122,9 +123,41 @@ class Runner:
 
 
 class Sync:
-    def __init__(self, runner=None, authority=None):
+    def __init__(self, runner=None, authority=None, *, use_gh_cache: bool | None = None, gh_cache_dir: Path | str | None = None):
         self.runner = runner or Runner()
         self.authority = authority or DenyPolicy()
+        self._use_gh_cache = (runner is None) if use_gh_cache is None else bool(use_gh_cache)
+        self._gh_cache_dir = gh_cache_dir
+
+    def _gh_rest_get(self, path: str) -> str:
+        if not self._use_gh_cache:
+            return self.run(["gh", "api", path]).stdout
+        bin_dir = str(Path(__file__).resolve().parent)
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import ade_gh_cache  # noqa: PLC0415
+
+        def _raw_runner(argv: list[str]) -> tuple[int, str, str]:
+            r = self.runner(["gh", *argv], None)
+            if (not isinstance(r, subprocess.CompletedProcess) or type(r.returncode) is not int
+                    or not isinstance(r.stdout, str) or not isinstance(r.stderr, str)):
+                raise Held("malformed_runner_output")
+            return r.returncode, r.stdout, r.stderr
+
+        try:
+            res = ade_gh_cache.cached_rest_get(
+                path,
+                runner=_raw_runner,
+                reserve_min_ratio=ade_gh_cache.DEFAULT_RESERVE_RATIO,
+                cache_dir=self._gh_cache_dir,
+            )
+        except ade_gh_cache.RestReserveLowError as exc:
+            raise Held("github_rest_reserve_low") from exc
+        except ade_gh_cache.GhCacheError as exc:
+            raise Held("command_failed:gh") from exc
+        if res.status != 200:
+            raise Held("command_failed:gh")
+        return res.body
 
     def run(self, argv, cwd=None, allowed=(0,)):
         r = self.runner(argv, cwd)
@@ -190,9 +223,9 @@ class Sync:
         if spec.channel == "stable":
             slug = spec.upstream.split("github.com/")[1]
             if spec.tag_prefix is None:
-                r = self.run(["gh", "api", "repos/" + slug + "/releases/latest"])
+                raw_rel = self._gh_rest_get("repos/" + slug + "/releases/latest")
                 try:
-                    release = json.loads(r.stdout)
+                    release = json.loads(raw_rel)
                     if (not isinstance(release, dict)
                             or release.get("draft") is not False or release.get("prerelease") is not False
                             or not isinstance(release.get("tag_name"), str)):
@@ -201,9 +234,9 @@ class Sync:
                 except (ValueError, AttributeError) as exc:
                     raise Held("stable_release_unavailable") from exc
             else:
-                r = self.run(["gh", "api", "repos/" + slug + "/releases?per_page=100"])
+                raw_rels = self._gh_rest_get("repos/" + slug + "/releases?per_page=100")
                 try:
-                    releases = json.loads(r.stdout)
+                    releases = json.loads(raw_rels)
                     if not isinstance(releases, list):
                         raise Held("stable_release_unavailable")
                     tag_re = re.compile(re.escape(spec.tag_prefix) + r"v?\d+(?:[._-][A-Za-z0-9]+)*\Z")
