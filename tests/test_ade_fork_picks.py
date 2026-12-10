@@ -1321,14 +1321,22 @@ def test_carried_list_and_apply_share_future_selection(world, capsys):
 
 
 def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_pointer(world, reg_worktree, tmp_path, monkeypatch, capsys):
-    """HERMES Lead gap: CoW pastures have a primary .git dir; allow them only with an active matching ade_claims record."""
+    """A CoW pasture needs live provenance and the caller's active claim."""
     import ade_claims
 
     state_dir = tmp_path / "ade-state"
     state_dir.mkdir()
     monkeypatch.setenv("ADE_STATE_DIR", str(state_dir))
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    cow_dir = home / ".cow"
+    cow_dir.mkdir(parents=True)
+    cow_state = cow_dir / "state.json"
+    owner = "87175f59-705d-42d9-ac34-d2dfc11e845e"
+    monkeypatch.delenv("ADE_CLAIM_ID", raising=False)
+    monkeypatch.setenv("PASEO_AGENT_ID", owner)
 
-    def _write_claim(cid: str, target_path: Path, state: object = "active", expires_at: str = "2099-01-01T00:00:00Z") -> None:
+    def _write_claim(cid: str, target_path: Path, state: object = "active", expires_at: object = "2099-01-01T00:00:00Z") -> None:
         ade_claims.write_claim({
             "schema_version": 1,
             "id": cid,
@@ -1338,7 +1346,7 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
             "state": state,
             "created_at": "2026-12-10T22:00:00Z",
             "expires_at": expires_at,
-            "owner": {"agent": "owner-1"},
+            "owner": {"agent": owner, "record": owner},
         })
 
     # 1. apply in an unclaimed primary checkout stays refused
@@ -1354,23 +1362,23 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
     assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
     assert "primary checkout" in capsys.readouterr().err
 
-    # 3. Expired or corrupt-timestamp/corrupt-state claims fail closed
-    _write_claim("expired-claim", world["primary"], expires_at="2020-01-01T00:00:00Z")
-    (world["primary"] / ".git" / "ade-claim").write_text("expired-claim\n", encoding="utf-8")
-    assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
-    assert "primary checkout" in capsys.readouterr().err
-    _write_claim("corrupt-exp-claim", world["primary"], expires_at="not-a-timestamp")
-    (world["primary"] / ".git" / "ade-claim").write_text("corrupt-exp-claim\n", encoding="utf-8")
-    assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
-    assert "primary checkout" in capsys.readouterr().err
-    _write_claim("corrupt-state-claim", world["primary"], state=123)
-    (world["primary"] / ".git" / "ade-claim").write_text("corrupt-state-claim\n", encoding="utf-8")
+    # 3. A matching claim alone cannot authorize an ordinary primary checkout.
+    _write_claim("pasture-claim", world["primary"])
+    (world["primary"] / ".git" / "ade-claim").write_text("pasture-claim\n", encoding="utf-8")
     assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
     assert "primary checkout" in capsys.readouterr().err
 
-    # 4. An active claim matching the CoW pasture's exact root allows apply
-    _write_claim("pasture-claim", world["primary"])
-    (world["primary"] / ".git" / "ade-claim").write_text("pasture-claim\n", encoding="utf-8")
+    cow_state.write_text(json.dumps({"pastures": [
+        {"path": str(world["primary"]), "source": str(world["up"]), "vcs": "git", "is_worktree": False},
+        {"path": str(reg_worktree["primary"]), "source": str(reg_worktree["wt"]), "vcs": "git", "is_worktree": False},
+    ]}), encoding="utf-8")
+
+    # 4. Registered pastures reject invalid claims and accept an explicit indefinite claim.
+    for bad_fields in ({"expires_at": "2020-01-01T00:00:00Z"}, {"expires_at": "not-a-timestamp"}, {"state": 123}):
+        _write_claim("pasture-claim", world["primary"], **bad_fields)
+        assert run_main(path, "apply", "--target", "desktop-build-2", "--workspace", str(world["primary"])) == 1
+        assert "primary checkout" in capsys.readouterr().err
+    _write_claim("pasture-claim", world["primary"], expires_at=None)
     code, report = fp.do_apply(path, FORKS, "desktop-build-2", world["primary"], dry_run=True)
     assert code == 0 and [e["id"] for e in report["applied"]] == ["a"]
     # Released claim refuses again
@@ -1387,6 +1395,32 @@ def test_apply_and_mark_allow_actively_claimed_cow_pasture_but_refuse_copied_poi
     assert "primary checkout" in capsys.readouterr().err
     _write_claim("reg-claim", reg_worktree["primary"])
     (reg_worktree["primary"] / ".git" / "ade-claim").write_text("reg-claim\n", encoding="utf-8")
+    before = reg.read_bytes()
+    for other in ("", "e3165589-e9b9-4fd6-bb0b-d8e7c3bbf2d1"):
+        monkeypatch.setenv("PASEO_AGENT_ID", other)
+        assert run_main(reg, "mark", "first", "--status", "dropped") == 1
+        assert "primary checkout" in capsys.readouterr().err
+        assert reg.read_bytes() == before
+    monkeypatch.setenv("PASEO_AGENT_ID", owner)
+
+    claim_file = ade_claims.claim_file("reg-claim")
+    missing_expiry = json.loads(claim_file.read_text(encoding="utf-8"))
+    del missing_expiry["expires_at"]
+    ade_claims.write_claim(missing_expiry)
+    assert run_main(reg, "mark", "first", "--status", "dropped") == 1
+    assert "primary checkout" in capsys.readouterr().err
+    assert reg.read_bytes() == before
+    _write_claim("reg-claim", reg_worktree["primary"])
     assert run_main(reg, "mark", "first", "--status", "dropped") == 0
     assert {e["id"]: e for e in fp.load_registry(reg, FORKS)}["first"]["status"] == "dropped"
     _write_claim("reg-claim", reg_worktree["primary"], state="released")
+
+    # mark uses a direct file write, so enforce ownership in linked trees too.
+    _write_claim("linked-claim", reg_worktree["wt"])
+    linked_reg = reg_worktree["wt"] / "reg.toml"
+    monkeypatch.setenv("PASEO_AGENT_ID", "")
+    assert run_main(linked_reg, "mark", "first", "--status", "dropped") == 1
+    assert "workspace claim" in capsys.readouterr().err
+    assert fp.load_registry(linked_reg, FORKS)[0]["status"] == "queued"
+    monkeypatch.setenv("PASEO_AGENT_ID", owner)
+    assert run_main(linked_reg, "mark", "first", "--status", "dropped") == 0

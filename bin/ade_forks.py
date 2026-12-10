@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "forks.toml"
 IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 TAG_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
+BRANCH_CHANNEL_REF = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]*\Z")
 
 
 def _valid_channel(value: object) -> bool:
@@ -29,7 +30,7 @@ def _valid_channel(value: object) -> bool:
     if value.startswith("branch:"):
         branch = value.removeprefix("branch:")
         if (
-            not TAG_PREFIX.fullmatch(branch)
+            not BRANCH_CHANNEL_REF.fullmatch(branch)
             or branch.endswith("/")
             or branch.endswith(".")
             or ".." in branch

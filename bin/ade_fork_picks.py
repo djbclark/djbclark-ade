@@ -2,7 +2,7 @@
 
 An operator-driven local build aid (docs/fork-picks.md), not a publication path:
 it reads `config/fork-picks.toml`, cherry-picks queued and carried entries onto a
-linked worktree's branch, edits an entry's status line, and reports entries the
+branch in a linked worktree or claimed CoW pasture, edits an entry's status line, and reports entries the
 upstream already carries. It never pushes and never touches a remote beyond
 `git fetch`. Every subprocess gets an argv list (no shell).
 
@@ -306,8 +306,8 @@ IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", 
                "sequencer", "BISECT_LOG")
 
 
-def _has_active_workspace_claim(path: Path) -> bool:
-    """True when `path` sits inside a git workspace with a valid, active, unexpired ade_claims record for its root."""
+def _workspace_write_allowed(path: Path, *, primary: bool) -> bool:
+    """Allow linked worktrees subject to their claim, or a registered CoW pasture owned by the caller."""
     try:
         if str(HERE) not in sys.path:
             sys.path.insert(0, str(HERE))
@@ -317,26 +317,45 @@ def _has_active_workspace_claim(path: Path) -> bool:
         if ws is None:
             return False
         claim = ade_claims.find_claim(ws, active_only=True)
-        if not isinstance(claim, dict):
+        if claim is None:
+            return not primary
+        caller = ade_claims.caller_ident()
+        if not ade_claims.is_mine(claim, caller):
             return False
-        # Strict allow-gate validation: verify raw on-disk claim explicitly has state=="active"
-        # and a parseable future UTC expires_at (avoiding ade_claims._sanitize's deny-guard defaults).
-        cid = claim.get("id")
-        if not isinstance(cid, str) or not ade_claims.valid_id(cid):
+        if not primary:
+            return True
+        # A primary checkout needs an affirmative claim. The sanitized deny-guard
+        # record intentionally treats unknown state and expiry as active.
+        raw = json.loads(ade_claims.claim_file(claim["id"]).read_text(encoding="utf-8"))
+        if (
+            not isinstance(raw, dict)
+            or raw.get("state") != "active"
+            or not ade_claims.same_path(raw.get("path"), ws.root)
+            or not ade_claims.is_mine({**raw, "id": claim["id"]}, caller)
+            or "expires_at" not in raw
+        ):
             return False
-        raw = json.loads(ade_claims.claim_file(cid).read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("state") != "active":
-            return False
-        expires = raw.get("expires_at")
-        if not isinstance(expires, str) or not expires.strip():
-            return False
-        norm = expires.strip()
-        if norm.endswith("Z"):
-            norm = norm[:-1] + "+00:00"
-        exp_dt = datetime.fromisoformat(norm)
-        if exp_dt.tzinfo is None or exp_dt.utcoffset() is None:
-            return False
-        return exp_dt.astimezone(timezone.utc) > datetime.now(timezone.utc)
+        expires = raw["expires_at"]
+        if expires is not None:
+            if not isinstance(expires, str):
+                return False
+            exp_dt = datetime.fromisoformat(expires)
+            if exp_dt.tzinfo is None or exp_dt <= datetime.now(timezone.utc):
+                return False
+
+        # Cow stores the clone-to-source mapping in its local state, separately
+        # from ADE claims. A general claim on a shared checkout is insufficient.
+        pastures = json.loads((Path.home() / ".cow" / "state.json").read_text(encoding="utf-8"))["pastures"]
+        return isinstance(pastures, list) and any(
+            isinstance(row, dict)
+            and row.get("vcs") == "git"
+            and row.get("is_worktree") is False
+            and isinstance(source := row.get("source"), str)
+            and Path(source).is_absolute()
+            and not ade_claims.same_path(source, ws.root)
+            and ade_claims.same_path(row.get("path"), ws.root)
+            for row in pastures
+        )
     except Exception:  # noqa: BLE001 - fail closed if claims state is unreadable or malformed
         return False
 
@@ -348,8 +367,12 @@ def check_workspace(wt: Path) -> tuple[str, str]:
     primary = is_primary_checkout(wt)
     if primary is None:
         raise RegistryError(f"workspace {wt} is not a git work tree")
-    if primary and not _has_active_workspace_claim(wt):
-        raise Refused("workspace is a primary checkout; use a linked worktree or claimed CoW pasture (AGENTS.md order 9)")
+    if not _workspace_write_allowed(wt, primary=primary):
+        if primary:
+            raise Refused(
+                "workspace is a primary checkout; use a linked worktree or a registered CoW pasture claimed by you"
+            )
+        raise Refused("workspace claim could not be verified for this caller")
     for name in IN_PROGRESS:
         path = git_ok(wt, "rev-parse", "--git-path", name).strip()
         path = Path(path) if os.path.isabs(path) else wt / path
@@ -620,8 +643,13 @@ def do_mark(registry: Path, forks: Path, pick_id: str, status: str, note: str | 
     primary = is_primary_checkout(registry.parent)
     if primary is None:
         raise Refused("the registry is not inside a git work tree; edit it in a linked worktree or claimed CoW pasture")
-    if primary and not _has_active_workspace_claim(registry.parent):
-        raise Refused("refusing to edit the registry in a primary checkout; use a linked worktree or claimed CoW pasture and a PR")
+    if not _workspace_write_allowed(registry.parent, primary=primary):
+        if primary:
+            raise Refused(
+                "refusing to edit the registry in a primary checkout; "
+                "use a linked worktree or a registered CoW pasture claimed by you"
+            )
+        raise Refused("registry workspace claim could not be verified for this caller")
     original = load_registry(registry, forks)
     current = next((e for e in original if e["id"] == pick_id), None)
     if current is None:

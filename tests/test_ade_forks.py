@@ -94,6 +94,11 @@ def test_invalid_policy_fails_closed(policy, change):
     assert forks.installer_hold("unmanaged").startswith("fork_policy_unavailable")
 
 
+def test_branch_channel_accepts_underscore_prefix(policy):
+    policy.write_text(policy.read_text().replace('channel = "stable"', 'channel = "branch:_topic"'))
+    assert forks.load_policy()[0]["channel"] == "branch:_topic"
+
+
 @pytest.mark.parametrize("contents", [None, "", "schema_version = 1\ncomponent = []\n", "bad = ["])
 def test_missing_empty_or_broken_policy_holds_all_execution(policy, contents):
     if contents is None:
