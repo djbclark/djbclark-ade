@@ -606,3 +606,43 @@ def test_live_rehandoff_executor_drives_cross_agent_handoff_and_skips_non_pi(tmp
 
     assert mod.rehandoff(plan, runner=failing_run, env=caller_env) == 1
 
+
+def test_transient_unread_mapped_suppresses_flapping_and_alerts_after_threshold(tmp_path: Path) -> None:
+    """1-2 transient partial-snapshot omissions of a mapped account do not spam the lead; 3 consecutive
+    omissions alert once with an accurate message, and recovery resets the counter."""
+    bin_dir, home, state, sent = _harness(tmp_path, [], extra={"unread_mapped": ["opencode-go-djbclark"]})
+    # Runs 1 and 2: transiently unread (< 3), logged quietly, zero messages sent.
+    assert _run(bin_dir, home) == 0
+    assert _run(bin_dir, home) == 0
+    assert _messages(sent) == []
+    assert json.loads((state / "unread-counts").read_text()) == {"opencode-go-djbclark": 2}
+    assert "transiently unread (2/3 scans)" in (state / "supervisor.log").read_text()
+
+    # Recovery on run 3 resets the counter cleanly without alerting.
+    (bin_dir / "feed.json").write_text(json.dumps({"stuck": [], "unread_mapped": []}))
+    assert _run(bin_dir, home) == 0
+    assert _messages(sent) == []
+    assert json.loads((state / "unread-counts").read_text()) == {}
+
+    # Three consecutive omissions trigger exactly one alert; a fourth run dedupes.
+    (bin_dir / "feed.json").write_text(json.dumps({"stuck": [], "unread_mapped": ["opencode-go-djbclark"]}))
+    for _ in range(4):
+        assert _run(bin_dir, home) == 0
+    msgs = _messages(sent)
+    assert len(msgs) == 1
+    assert "mapped account opencode-go-djbclark missing from aiuse for 3 consecutive scans" in msgs[0]
+    assert "no quota mapping" not in msgs[0]
+    assert f"{LEAD}|unread-mapped|opencode-go-djbclark" in json.loads((state / "notified").read_text())
+    assert json.loads((state / "unread-counts").read_text()) == {"opencode-go-djbclark": 4}
+
+
+def test_quota_error_preserves_unread_counts_without_incrementing(tmp_path: Path) -> None:
+    """A full quota_error outage must not increment or wipe per-account unread counts."""
+    bin_dir, home, state, sent = _harness(tmp_path, [], extra={"unread_mapped": ["opencode-go-djbclark"]})
+    assert _run(bin_dir, home) == 0
+    assert json.loads((state / "unread-counts").read_text()) == {"opencode-go-djbclark": 1}
+    (bin_dir / "feed.json").write_text(json.dumps({"stuck": [], "quota_error": "aiuse exited 1"}))
+    assert _run(bin_dir, home) == 0
+    assert json.loads((state / "unread-counts").read_text()) == {"opencode-go-djbclark": 1}
+    assert len(_messages(sent)) == 1 and "quota unread" in _messages(sent)[0]
+
