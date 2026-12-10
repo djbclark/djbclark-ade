@@ -54,18 +54,35 @@ def _has_unacked_candidate(base: Path) -> bool:
     return False
 
 
+def _resolve_state_dir(raw: str) -> Path:
+    """Resolve ancestor symlinks without dereferencing a symlinked leaf directory."""
+    expanded = Path(raw).expanduser()
+    if expanded.name in ("", ".", ".."):
+        return expanded.resolve()
+    return expanded.parent.resolve() / expanded.name
+
+
 def run_hook(stdin_text: str | None = None, *, ws_factory=None) -> dict | None:
     """Evaluate PostToolUse stdin and return hookSpecificOutput dict or None."""
     if stdin_text is not None:
         try:
-            json.loads(stdin_text)
+            data = json.loads(stdin_text)
         except Exception:  # noqa: BLE001 - unreadable hook stdin is a silent no-op
+            return None
+        if not isinstance(data, dict):
+            return None
+        # Sub-agent tool calls share the parent's PASEO_AGENT_ID and carry a truthy agent_id;
+        # never deliver or mark parent {inbox} items on a sub-agent event.
+        if data.get("agent_id"):
+            return None
+        event_name = data.get("hook_event_name")
+        if event_name is not None and event_name != "PostToolUse":
             return None
     caller = _canonical_uuid(os.environ.get("PASEO_AGENT_ID"))
     if caller is None:
         return None
     raw_dir = os.environ.get("ADE_DOORBELL_STATE_DIR") or str(Path.home() / ".local/state/djbclark-ade/doorbell")
-    base = Path(raw_dir).expanduser().resolve()
+    base = _resolve_state_dir(raw_dir)
     if not _has_unacked_candidate(base):
         return None
 

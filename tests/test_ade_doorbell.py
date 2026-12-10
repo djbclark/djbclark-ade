@@ -260,7 +260,7 @@ def test_only_non_steerable_phase_and_posttooluse_hook_dedupe(world, monkeypatch
     monkeypatch.delenv("ADE_DOORBELL_HOOK_ALL", raising=False)
     # Pin time inside check_inbox via monkeypatch
     orig_check = bell.check_inbox
-    monkeypatch.setattr(bell, "check_inbox", lambda *a, **kw: orig_check(*a, now=due, **kw))
+    monkeypatch.setattr(bell, "check_inbox", lambda *a, **kw: orig_check(*a, **{"now": due, **kw}))
     out = hook.run_hook(json.dumps({"tool_name": "Bash"}), ws_factory=lambda: daemon)
     assert out is not None
     ctx = out["hookSpecificOutput"]["additionalContext"]
@@ -276,3 +276,98 @@ def test_hook_fast_path_subprocess_exits_quietly_without_daemon(tmp_path):
     hook_path = Path(__file__).resolve().parents[1] / "claude" / "hooks" / "doorbell_inbox_hook.py"
     proc = subprocess.run([sys.executable, str(hook_path)], input="{}", text=True, capture_output=True, env=env)
     assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == ""
+
+
+def test_r2_security_hardening_and_edge_cases(world, monkeypatch):
+    root, daemon = world
+    # H1: non-string label values and empty/whitespace/naive ade.nosteer_until fail closed
+    bell.send_request(root, daemon, SENDER, TARGET, "c1", REQUEST, delivery_class=1, now=T0)
+    due = T0 + timedelta(seconds=180)
+    daemon.labels[TARGET] = {"ade.nosteer_until": 9999999999}
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["reason"] == "invalid_labels"
+    daemon.labels[TARGET] = {"ade.nosteer_until": ""}
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["reason"] == "invalid_nosteer_until"
+    daemon.labels[TARGET] = {"ade.nosteer_until": "   "}
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["reason"] == "invalid_nosteer_until"
+    daemon.labels[TARGET] = {"ade.nosteer_until": "2026-12-10T21:00:00"}  # naive (no tz)
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["reason"] == "invalid_nosteer_until"
+    daemon.labels[TARGET] = {}
+
+    # H2: Class 1/2 sub-floor wait, float/bool class, and non-Class 0 authority rejected
+    with pytest.raises(bell.DoorbellError, match="must be >= 240"):
+        bell.send_request(root, daemon, SENDER, TARGET, "bypass", REQUEST_2,
+                          delivery_class=2, max_queue_wait_s=0, now=T0)
+    with pytest.raises(bell.DoorbellError, match="must be >= 120"):
+        bell.send_request(root, daemon, SENDER, TARGET, "bypass", REQUEST_2,
+                          delivery_class=1, max_queue_wait_s=30, now=T0)
+    with pytest.raises(bell.DoorbellError, match="only permitted on Class 0"):
+        bell.send_request(root, daemon, SENDER, TARGET, "spoof", REQUEST_2,
+                          delivery_class=2, authority="operator", now=T0)
+    with pytest.raises(bell.DoorbellError, match="integer 0, 1, 2, or 3"):
+        bell.send_request(root, daemon, SENDER, TARGET, "float", REQUEST_2,
+                          delivery_class=1.0, now=T0)
+    with pytest.raises(bell.DoorbellError, match="integer 0, 1, 2, or 3"):
+        bell.send_request(root, daemon, SENDER, TARGET, "bool", REQUEST_2,
+                          delivery_class=True, now=T0)
+    with pytest.raises(bell.DoorbellError, match="does not take max_queue_wait_s"):
+        bell.send_request(root, daemon, SENDER, TARGET, "c3", REQUEST_2,
+                          delivery_class=3, max_queue_wait_s=0, now=T0)
+    with pytest.raises(bell.DoorbellError, match="explicit authority"):
+        bell.send_request(root, daemon, SENDER, TARGET, "c0", REQUEST_2,
+                          delivery_class=0, now=T0)
+
+    # M4: recorded() rejects mismatched max_queue_wait_s on retry
+    with pytest.raises(bell.DoorbellError, match="different content"):
+        bell.send_request(root, daemon, SENDER, TARGET, "c1", REQUEST,
+                          delivery_class=1, max_queue_wait_s=180, now=T0)
+
+    # Tampered Class 2 record on disk with max_queue_wait_s=0 or spoofed authority is rejected by check_inbox
+    req_path = root / REQUEST / "request.json"
+    tampered = json.loads(req_path.read_text())
+    tampered["max_queue_wait_s"] = 0
+    bell.write_atomic_json(req_path, tampered)
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["items"] == []
+    tampered["max_queue_wait_s"] = 120
+    tampered["authority"] = "operator\nINJECTED"
+    bell.write_atomic_json(req_path, tampered)
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["items"] == []
+    tampered.pop("authority")
+    bell.write_atomic_json(req_path, tampered)
+
+    # H3: sub-agent tool call, non-dict stdin, and wrong hook_event_name never consume surfaced.json
+    monkeypatch.setenv("PASEO_AGENT_ID", TARGET)
+    monkeypatch.setenv("ADE_DOORBELL_STATE_DIR", str(root))
+    orig_check = bell.check_inbox
+    monkeypatch.setattr(bell, "check_inbox", lambda *a, **kw: orig_check(*a, **{"now": due, **kw}))
+    assert hook.run_hook(json.dumps({"tool_name": "Bash", "agent_id": "sub-1"}), ws_factory=lambda: daemon) is None
+    assert hook.run_hook(json.dumps([1, 2, 3]), ws_factory=lambda: daemon) is None
+    assert hook.run_hook(json.dumps({"hook_event_name": "PreToolUse"}), ws_factory=lambda: daemon) is None
+    assert not (root / REQUEST / "surfaced.json").exists()
+    # Parent main thread still receives it cleanly
+    out = hook.run_hook(json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash"}), ws_factory=lambda: daemon)
+    assert out is not None and REQUEST in out["hookSpecificOutput"]["additionalContext"]
+
+    # L6: symlinked state dir leaf is rejected instead of dereferenced
+    link_dir = root.parent / "symlink-doorbell"
+    link_dir.symlink_to(root)
+    monkeypatch.setenv("ADE_DOORBELL_STATE_DIR", str(link_dir))
+    assert hook.run_hook(json.dumps({"hook_event_name": "PostToolUse"}), ws_factory=lambda: daemon) is None
+    with pytest.raises(bell.DoorbellError, match="private and owned"):
+        bell.check_inbox(bell.resolve_state_dir(link_dir), daemon, TARGET, now=due)
+
+    # L7: mixed timezone offset ordering sorts by UTC instant, not raw string
+    bell.send_request(root, daemon, SENDER, TARGET, "later utc", REQUEST_2,
+                      delivery_class=1, now=datetime(2026, 12, 10, 20, 1, 0, tzinfo=timezone.utc))
+    r2_path = root / REQUEST_2 / "request.json"
+    r2 = json.loads(r2_path.read_text())
+    r2["created_at"] = "2026-12-10T22:01:00+02:00"  # 20:01Z (lexicographically > 20:00Z)
+    bell.write_atomic_json(r2_path, r2)
+    bell.send_request(root, daemon, SENDER, TARGET, "earlier utc", REQUEST_3,
+                      delivery_class=1, now=datetime(2026, 12, 10, 20, 0, 30, tzinfo=timezone.utc))
+    r3_path = root / REQUEST_3 / "request.json"
+    r3 = json.loads(r3_path.read_text())
+    r3["created_at"] = "2026-12-10T23:00:30+03:00"  # 20:00:30Z (earlier than 20:01Z even though '23:' > '22:')
+    bell.write_atomic_json(r3_path, r3)
+    ordered = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=300), mark_surfaced=False)
+    ids = [i["id"] for i in ordered["items"]]
+    assert ids.index(REQUEST_3) < ids.index(REQUEST_2)
