@@ -105,9 +105,10 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
         `ask_question` — even a single short queue line with markdown links — can cause Gemini
         (`gemini-pro-orchestrator` Carbon, observed 2026-12-10) to terminate on `<EOS>` without
         emitting the `ask_question` tool call. Emit `ask_question` as the turn's first output
-        with zero pre-card text; send any queue list or clickable links in an earlier message
-        (or in the closing summary), note `(Queued #N)` briefly inside `question`, and reserve
-        `Ref:` strictly for the turn-ending closing reply.
+        with zero pre-card text; send any queue list or clickable links needed *before* deciding
+        (rule 2.6a) in an earlier message (non-decision summary links may wait for the closing
+        summary), note `(Queued #N)` briefly inside `question`, and reserve `Ref:` strictly for the
+        turn-ending closing reply.
    - **Recovery (`"2 then 1"` ruling, 2026-11-23):** to recover a session stuck
      in a hung `ask_question` turn, verify the stall with `bin/ade-unstick-ask --check --only-agent UUID`.
      Check [local control eligibility](../../docs/messaging-architecture.md#eligible-local-control).
