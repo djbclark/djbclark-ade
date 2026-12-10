@@ -8,8 +8,6 @@ import stat
 import subprocess
 import sys
 
-import pytest
-
 REPO = Path(__file__).resolve().parent.parent
 BIN = REPO / "bin"
 SHIM = REPO / "libexec" / "agent-bin" / "paseo"
@@ -27,6 +25,8 @@ TARGET_AGY = "22222222-2222-4222-8222-222222222222"
 TARGET_HERMES = "33333333-3333-4333-8333-333333333333"
 TARGET_CLAUDE = "44444444-4444-4444-8444-444444444444"
 TARGET_PI = "55555555-5555-4555-8555-555555555555"
+SENDER_LEAD = "66666666-6666-4666-8666-666666666666"
+SENDER_EXT_REV = "77777777-7777-4777-8777-777777777777"
 
 
 def test_state_file_lifecycle_hardening_and_allowlist_cap(tmp_path: Path) -> None:
@@ -34,6 +34,8 @@ def test_state_file_lifecycle_hardening_and_allowlist_cap(tmp_path: Path) -> Non
     env = {ts.ENV_STATE_FILE: str(sf)}
 
     assert ts.is_enabled(env=env)[0] is False
+    # NUL byte in state path fails closed (L1).
+    assert ts.is_enabled(env={ts.ENV_STATE_FILE: "/tmp/bad\x00path.json"})[0] is False
 
     ts.write_state(True, reason="test", providers=["claude", "antigravity", "hermes"], env=env)
     assert stat.S_IMODE(sf.stat().st_mode) == 0o600
@@ -51,10 +53,12 @@ def test_state_file_lifecycle_hardening_and_allowlist_cap(tmp_path: Path) -> Non
     sf.chmod(0o600)
     assert ts.is_enabled(env=env)[0] is True
 
-    # Symlink state file fails closed.
+    # Symlink state file fails closed in both reader and CLI writer (L2).
     link = tmp_path / "link.json"
     link.symlink_to(sf)
     assert ts.is_enabled(env={ts.ENV_STATE_FILE: str(link)})[0] is False
+    r_bad = subprocess.run([str(CLI), "on"], env={ts.ENV_STATE_FILE: str(link)}, capture_output=True, text=True, check=False)
+    assert r_bad.returncode == 1 and "FAIL" in r_bad.stderr
 
     ts.write_state(False, env=env)
     assert not sf.exists()
@@ -66,9 +70,9 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
     env = {ts.ENV_STATE_FILE: str(sf)}
     ts.write_state(True, env=env)
 
-    def mk_rec(provider: str, status: str = "running", pending=None, archived: bool = False, labels=None):
-        rec = {
-            "Id": TARGET_CODEX,
+    def mk_rec(provider: str, status: str = "running", pending=None, archived: bool = False, labels=None, tid: str = TARGET_CODEX):
+        rec: dict = {
+            "Id": tid,
             "Provider": provider,
             "Status": status,
             "Archived": archived,
@@ -85,10 +89,48 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
         )
         assert ok is True, (prov, reason)
 
+    # H1: Missing Labels AND labels_fn=None MUST fail closed!
+    ok, reason = ts.should_promote_to_steer(
+        TARGET_CODEX, inspect_fn=lambda _t: mk_rec("codex"), labels_fn=None, env=env, now=1700000000.0
+    )
+    assert ok is False and reason == "labels_unavailable"
+
+    # H2: Sender with ade.kind=external-review MUST be refused; ordinary lead sender allowed.
+    ok, reason = ts.should_promote_to_steer(
+        TARGET_CODEX,
+        inspect_fn=lambda _t: mk_rec("codex"),
+        labels_fn=lambda aid: {"ade.kind": "external-review"} if aid == SENDER_EXT_REV else {},
+        sender_id=SENDER_EXT_REV,
+        env=env,
+        now=1700000000.0,
+    )
+    assert ok is False and reason == "sender_external_review"
+
+    ok, reason = ts.should_promote_to_steer(
+        TARGET_CODEX,
+        inspect_fn=lambda _t: mk_rec("codex"),
+        labels_fn=lambda aid: {} if aid in (TARGET_CODEX, SENDER_LEAD) else None,
+        sender_id=SENDER_LEAD,
+        env=env,
+        now=1700000000.0,
+    )
+    assert ok is True, reason
+
+    # H3: Leading-dash target and missing rec Id fail closed.
+    ok, reason = ts.should_promote_to_steer(
+        "--help", inspect_fn=lambda _t: mk_rec("codex"), labels_fn=lambda _t: {}, env=env
+    )
+    assert ok is False and reason == "invalid_target"
+
+    ok, reason = ts.should_promote_to_steer(
+        TARGET_CODEX, inspect_fn=lambda _t: mk_rec("codex", tid=""), labels_fn=lambda _t: {}, env=env
+    )
+    assert ok is False and reason == "missing_target_id"
+
     # Blocked providers: antigravity, hermes, unknown
     for prov in ("antigravity", "antigravity/gemini-4-neon", "hermes", "unknown", ""):
         ok, _ = ts.should_promote_to_steer(
-            TARGET_AGY, inspect_fn=lambda _t, p=prov: mk_rec(p), labels_fn=lambda _t: {}, env=env, now=1700000000.0
+            TARGET_AGY, inspect_fn=lambda _t, p=prov: mk_rec(p, tid=TARGET_AGY), labels_fn=lambda _t: {}, env=env, now=1700000000.0
         )
         assert ok is False, prov
 
@@ -117,7 +159,7 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
     )
     assert ok is False and reason == "pending_permissions"
 
-    # External reviewer label blocks
+    # External reviewer recipient blocks
     ok, reason = ts.should_promote_to_steer(
         TARGET_CODEX,
         inspect_fn=lambda _t: mk_rec("codex"),
@@ -126,24 +168,25 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
     )
     assert ok is False and reason == "external_review"
 
-    # Active or malformed ade.nosteer_until blocks; expired allows
+    # M1: NaN clock, active, malformed, and empty/whitespace ade.nosteer_until all fail closed; expired allows.
     ok, reason = ts.should_promote_to_steer(
         TARGET_CODEX,
         inspect_fn=lambda _t: mk_rec("codex"),
         labels_fn=lambda _t: {"ade.nosteer_until": "2099-01-01T00:00:00Z"},
         env=env,
-        now=1700000000.0,
+        now=float("nan"),
     )
-    assert ok is False and reason == "nosteer_until"
+    assert ok is False and reason == "invalid_clock"
 
-    ok, reason = ts.should_promote_to_steer(
-        TARGET_CODEX,
-        inspect_fn=lambda _t: mk_rec("codex"),
-        labels_fn=lambda _t: {"ade.nosteer_until": "not-a-timestamp"},
-        env=env,
-        now=1700000000.0,
-    )
-    assert ok is False and reason == "nosteer_until"
+    for bad_val in ("2099-01-01T00:00:00Z", "not-a-timestamp", "", "   "):
+        ok, reason = ts.should_promote_to_steer(
+            TARGET_CODEX,
+            inspect_fn=lambda _t: mk_rec("codex"),
+            labels_fn=lambda _t, v=bad_val: {"ade.nosteer_until": v},
+            env=env,
+            now=1700000000.0,
+        )
+        assert ok is False and reason == "nosteer_until", bad_val
 
     ok, _ = ts.should_promote_to_steer(
         TARGET_CODEX,
@@ -155,7 +198,7 @@ def test_should_promote_to_steer_provider_and_safety_gates(tmp_path: Path) -> No
     assert ok is True
 
 
-def test_rewrite_send_behavior_to_steer_preserves_operands_and_prompt() -> None:
+def test_rewrite_send_behavior_to_steer_preserves_operands_last_wins_and_non_send() -> None:
     out, changed = ts.rewrite_send_behavior_to_steer(
         ["send", "--json", "--no-wait", "--behavior", "queue", TARGET_CODEX, "--prompt", "say --behavior queue"]
     )
@@ -174,15 +217,34 @@ def test_rewrite_send_behavior_to_steer_preserves_operands_and_prompt() -> None:
     assert changed4 is False
     assert out4 == ["send", "--behavior", "interrupt", TARGET_CODEX, "stop"]
 
-    out5, changed5 = ts.rewrite_send_behavior_to_steer(["send", TARGET_CODEX, "--", "--behavior", "queue"])
-    assert changed5 is True
-    assert out5 == ["send", "--behavior", "steer", TARGET_CODEX, "--", "--behavior", "queue"]
+    # M2: Last-flag-wins (`--behavior queue --behavior interrupt` -> effective interrupt, must NOT rewrite).
+    out5, changed5 = ts.rewrite_send_behavior_to_steer(
+        ["send", "--behavior", "queue", "--behavior", "interrupt", TARGET_CODEX, "stop"]
+    )
+    assert changed5 is False
+    assert out5 == ["send", "--behavior", "queue", "--behavior", "interrupt", TARGET_CODEX, "stop"]
+
+    # M2: Non-`send` commands must NEVER be rewritten.
+    for non_send in (["run", "--behavior", "queue", "hi"], ["logs", "send", TARGET_CODEX]):
+        out_ns, ch_ns = ts.rewrite_send_behavior_to_steer(non_send)
+        assert ch_ns is False and out_ns == non_send
+
+    # M2: `--host send` before actual `send` verb must not insert after host operand.
+    out6, changed6 = ts.rewrite_send_behavior_to_steer(["--host", "send", "send", TARGET_CODEX, "hi"])
+    assert changed6 is True
+    assert out6 == ["--host", "send", "send", "--behavior", "steer", TARGET_CODEX, "hi"]
+
+    out7, changed7 = ts.rewrite_send_behavior_to_steer(["send", TARGET_CODEX, "--", "--behavior", "queue"])
+    assert changed7 is True
+    assert out7 == ["send", "--behavior", "steer", TARGET_CODEX, "--", "--behavior", "queue"]
 
 
-def test_cli_and_shim_end_to_end_promotion_and_guardrails(tmp_path: Path) -> None:
+def test_cli_and_shim_end_to_end_promotion_ls_labels_and_guardrails(tmp_path: Path) -> None:
     sf = tmp_path / "temp-steer.json"
     log_path = tmp_path / "calls.jsonl"
     agents_path = tmp_path / "agents.json"
+    # Note: fake `agent inspect` intentionally OMITS `Labels` (matching real Paseo CLI) so
+    # `_labels()` (`paseo ls -g --background --json`) is genuinely exercised end-to-end!
     agents_path.write_text(
         json.dumps(
             {
@@ -197,6 +259,14 @@ def test_cli_and_shim_end_to_end_promotion_and_guardrails(tmp_path: Path) -> Non
                     "Labels": {},
                 },
                 TARGET_PI: {"Provider": "pi", "Status": "running", "Archived": False, "PendingPermissions": [], "Labels": {}},
+                SENDER_LEAD: {"Provider": "antigravity", "Status": "running", "Archived": False, "PendingPermissions": [], "Labels": {}},
+                SENDER_EXT_REV: {
+                    "Provider": "claude",
+                    "Status": "running",
+                    "Archived": False,
+                    "PendingPermissions": [],
+                    "Labels": {"ade.kind": "external-review"},
+                },
             }
         ),
         encoding="utf-8",
@@ -210,10 +280,14 @@ with pathlib.Path({str(log_path)!r}).open("a", encoding="utf-8") as f:
     f.write(json.dumps(a) + "\\n")
 agents = json.loads(pathlib.Path({str(agents_path)!r}).read_text("utf-8"))
 if a[:2] == ["agent", "inspect"]:
-    rec = agents.get(a[2])
+    # Support both `agent inspect <id> --json` and `agent inspect --json -- <id>`
+    tid = a[-1] if "--" in a else a[2]
+    rec = agents.get(tid)
     if rec is None:
         sys.exit(1)
-    print(json.dumps({{"Id": a[2], **rec}}))
+    # Deliberately omit Labels to mirror real `paseo agent inspect --json`
+    inspect_out = {{k: v for k, v in rec.items() if k != "Labels"}}
+    print(json.dumps({{"Id": tid, **inspect_out}}))
     sys.exit(0)
 if a[:1] == ["ls"]:
     print(json.dumps([{{"id": k, "labels": v.get("Labels", {{}})}} for k, v in agents.items()]))
@@ -229,16 +303,16 @@ sys.exit(0)
         "HOME": str(tmp_path),
         "ADE_REAL_PASEO": str(fake_paseo),
         "ADE_PYTHON": sys.executable,
+        "PASEO_AGENT_ID": SENDER_LEAD,
         ts.ENV_STATE_FILE: str(sf),
     }
 
-    # CLI on -> status -> off
     r_on = subprocess.run([str(CLI), "on"], env=base_env, capture_output=True, text=True, check=False)
     assert r_on.returncode == 0, r_on.stderr
     r_st = subprocess.run([str(CLI), "status", "--json"], env=base_env, capture_output=True, text=True, check=False)
     assert r_st.returncode == 0 and json.loads(r_st.stdout)["enabled"] is True
 
-    # Running Codex & Pi -> promoted queue->steer
+    # Running Codex & Pi -> promoted queue->steer; verify `ls -g --background --json` and `--` in inspect!
     for tid in (TARGET_CODEX, TARGET_PI):
         log_path.unlink(missing_ok=True)
         p = subprocess.run(
@@ -251,7 +325,23 @@ sys.exit(0)
         assert p.returncode == 0, p.stderr
         calls = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
         send_call = [c for c in calls if c[:1] == ["send"]][-1]
-        assert "--behavior" in send_call and send_call[send_call.index("--behavior") + 1] == "steer"
+        assert send_call[send_call.index("--behavior") + 1] == "steer"
+        assert any(c == ["ls", "-g", "--background", "--json"] for c in calls)
+        assert any(c == ["agent", "inspect", "--json", "--", tid] for c in calls)
+
+    # External-review sender -> stays on queue even when targeting running Codex (H2)!
+    log_path.unlink(missing_ok=True)
+    p_ext = subprocess.run(
+        [str(SHIM), "send", TARGET_CODEX, "review", "--json", "--no-wait", "--behavior", "queue"],
+        env={**base_env, "PASEO_AGENT_ID": SENDER_EXT_REV},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_ext.returncode == 0, p_ext.stderr
+    calls_ext = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+    send_ext = [c for c in calls_ext if c[:1] == ["send"]][-1]
+    assert send_ext[send_ext.index("--behavior") + 1] == "queue"
 
     # Antigravity, Hermes, and Claude with pending permission card -> STAY on queue
     for tid in (TARGET_AGY, TARGET_HERMES, TARGET_CLAUDE):

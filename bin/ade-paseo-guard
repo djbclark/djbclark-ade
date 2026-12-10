@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """ade-paseo-guard: the decision half of the `paseo` PATH shim (libexec/agent-bin/paseo), ls-06, 2026-11-14; Venice guard 2026-12-07; permit guard 2026-12-09.
 
-Three guards run in the `paseo` CLI path itself, whoever builds the command:
+Four checks run in the `paseo` CLI path itself, whoever builds the command:
   1. Archived/replaced send guard (docs/archived-send-guard.md): judge `[global opts] [agent] send [opts] TARGET ...`,
      pass, redirect to successor (rewriting `--host` on cross-host redirects), or refuse (exit 4). Fails closed (exit 4)
      on unexpected errors (`docs/fleet-load-distribution.md` §XII.E.3).
-  2. Venice.ai launch/update guard (operator ruling 2026-12-07, `bin/ade_venice_guard.py`): judge `run`,
+  2. Reversible provider-gated temporary steer workaround (2026-12-10, `bin/ade_temp_steer.py`, `bin/ade-temp-steer`):
+     off by default (zero overhead); when enabled via `~/.local/state/djbclark-ade/temp-steer-workaround.json`, promotes
+     local non-redirected `send` `queue` -> `steer` only for running Claude/Codex/Pi recipients with `PendingPermissions == []`,
+     non-external-review sender/recipient, and no active `ade.nosteer_until` lease (fails closed to `queue`).
+  3. Venice.ai launch/update guard (operator ruling 2026-12-07, `bin/ade_venice_guard.py`): judge `run`,
      `agent run|create|update`, and `schedule create|update`; refuse `--env`/`-e` setting `ADE_ALLOW_VENICE` or
      `VENICE_API_KEY`, and refuse `pi/venice/*` / `venice/*` targets unless Dann-exempt or explicitly approved via
      `ADE_ALLOW_VENICE=1` (fails closed, exit 4). Always unsets `ADE_ALLOW_VENICE` before `os.execv` of the real paseo.
-  3. Peer-elicitation / permission-response guard (Rule 11, 2026-12-09, `bin/ade_permit_guard.py`, getpaseo/paseo#12787):
+  4. Peer-elicitation / permission-response guard (Rule 11, 2026-12-09, `bin/ade_permit_guard.py`, getpaseo/paseo#12787):
      judge `[global opts] permit allow|deny ...`; refuse operator `ask_question`/`elicitation`/plan/mode cards, `--all`,
      remote (`--host`/`PASEO_HOST`) or alternate `--home`, and non-owned peer agents (fails closed, exit 4). Always unsets
      `ADE_ALLOW_PEER_PERMIT` before `os.execv` of the real paseo.
@@ -195,7 +199,13 @@ def run(argv: list[str], env=None) -> int:
                 args[idx] = d.target
                 if target_srv:
                     args = rewrite_host_flag(args, str(target_srv), local_server_id=_local_server_id(env))
-            elif d.action == sg.PASS and remote_host is None and not (env.get("PASEO_HOST") or "").strip():
+            elif (
+                d.action == sg.PASS
+                and not d.replaced_by
+                and not d.resumed
+                and remote_host is None
+                and not (env.get("PASEO_HOST") or "").strip()
+            ):
                 # Reversible provider-gated temporary steer workaround (operator ruling 2026-12-10):
                 # fail closed to original `queue` args on any error or ineligibility.
                 try:
@@ -209,6 +219,7 @@ def run(argv: list[str], env=None) -> int:
                                 target,
                                 inspect_fn=inspect_fn,
                                 labels_fn=labels_fn,
+                                sender_id=env.get("PASEO_AGENT_ID"),
                                 env=env,
                             )
                             if promote:

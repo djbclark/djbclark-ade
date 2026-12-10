@@ -8,8 +8,8 @@ Usage:
 
 Manages `~/.local/state/djbclark-ade/temp-steer-workaround.json` (mode `0600`).
 Only Claude, Codex, and Pi recipients with `Status == "running"` and `PendingPermissions == []`
-are ever eligible; Antigravity, Hermes, pending cards, redirected sends, and remote hosts
-always stay on `queue`.
+are ever eligible; Antigravity, Hermes, pending cards, external reviewers, redirected sends,
+and remote hosts always stay on `queue`.
 """
 from __future__ import annotations
 
@@ -39,14 +39,18 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
-    if args.cmd == "on":
-        path = ts.write_state(True, reason=args.reason)
-        print(f"ade-temp-steer: ENABLED (providers={sorted(ts.STEERABLE_PROVIDERS)}, state={path})")
-        return 0
-    if args.cmd == "off":
-        path = ts.write_state(False)
-        print(f"ade-temp-steer: DISABLED (removed {path})")
-        return 0
+    try:
+        if args.cmd == "on":
+            path = ts.write_state(True, reason=args.reason)
+            print(f"ade-temp-steer: ENABLED (providers={sorted(ts.STEERABLE_PROVIDERS)}, state={path})")
+            return 0
+        if args.cmd == "off":
+            path = ts.write_state(False)
+            print(f"ade-temp-steer: DISABLED (removed {path})")
+            return 0
+    except (ValueError, OSError) as exc:
+        print(f"ade-temp-steer: FAIL ({exc})", file=sys.stderr)
+        return 1
 
     enabled, providers, path = ts.is_enabled()
     doc = {

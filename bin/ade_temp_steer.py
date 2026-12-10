@@ -6,14 +6,17 @@ and native max_queue_wait cooperative soft-steer) is rolled out.
 When explicitly enabled via `~/.local/state/djbclark-ade/temp-steer-workaround.json`
 (managed by `bin/ade-temp-steer on|off|status`), allows `bin/ade-paseo-guard` to promote
 local `paseo send --behavior queue` (or omitted `--behavior`) to `--behavior steer` ONLY
-when the live recipient is verified safe for non-aborting native steering:
+when the live recipient and sender are verified safe for non-aborting native steering:
   - Provider base is in `STEERABLE_PROVIDERS` (`claude`, `codex`, `pi`) — NEVER
     `antigravity`, `hermes`, or unknown (Fork 12 falls back to `replaceAdmittedForegroundTurn`
     and aborts active turns, subagents, and background tasks).
   - `Archived` is `False` and `Status` is `"running"`.
   - `PendingPermissions` is explicitly `[]` (never steer while an operator card is open).
-  - Not `ade.kind=external-review` and no unexpired/invalid `ade.nosteer_until` lease.
-  - Not redirected by succession and not targeting a remote `--host` / `PASEO_HOST`.
+  - Neither recipient nor sender (`PASEO_AGENT_ID`) carries `ade.kind=external-review`,
+    and recipient carries no present-empty/invalid/unexpired `ade.nosteer_until` lease
+    (label lookup always fails closed when unavailable).
+  - Not redirected by succession, not `ADE_ALLOW_REPLACED_SEND` / archived-resume, and
+    not targeting a remote `--host` / `PASEO_HOST`.
 
 Fails closed to `queue` on any error, missing field, or ambiguity. Zero overhead when off.
 """
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -51,12 +55,17 @@ def is_enabled(env: Mapping[str, str] | None = None) -> tuple[bool, frozenset[st
     path = state_file_path(src)
     if (src.get(ENV_DISABLE) or "").strip() == "1":
         return False, frozenset(), path
-    if path.parent.is_symlink() or path.is_symlink():
-        return False, frozenset(), path
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
+        if "\x00" in str(path) or path.parent.is_symlink() or path.is_symlink():
+            return False, frozenset(), path
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         fd = os.open(str(path), flags)
-    except OSError:
+    except (OSError, ValueError):
         return False, frozenset(), path
     try:
         st = os.fstat(fd)
@@ -102,8 +111,8 @@ def write_state(
 ) -> Path:
     """Enable or disable the temporary workaround atomically. Never widens `STEERABLE_PROVIDERS`."""
     path = state_file_path(env)
-    if path.parent.is_symlink() or path.is_symlink():
-        raise ValueError(f"refused symlink temp-steer state path: {path}")
+    if "\x00" in str(path) or path.parent.is_symlink() or path.is_symlink():
+        raise ValueError(f"refused symlink or invalid temp-steer state path: {path}")
     if not enabled:
         try:
             path.unlink()
@@ -163,7 +172,8 @@ def _parse_iso_utc(value: str) -> float | None:
         return None
     if dt.tzinfo is None:
         return None
-    return dt.timestamp()
+    ts = dt.timestamp()
+    return ts if math.isfinite(ts) else None
 
 
 def _extract_labels(rec: Mapping[str, Any]) -> dict[str, str] | None:
@@ -178,19 +188,32 @@ def should_promote_to_steer(
     *,
     inspect_fn: Callable[[str], dict[str, Any] | None],
     labels_fn: Callable[[str], dict[str, str] | None] | None = None,
+    sender_id: str | None = None,
     env: Mapping[str, str] | None = None,
     now: float | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed eligibility check for temporary `queue` -> `steer` promotion."""
-    enabled, allowed_providers, _ = is_enabled(env=env)
+    proc_env = os.environ if env is None else env
+    enabled, allowed_providers, _ = is_enabled(env=proc_env)
     if not enabled:
         return False, "disabled"
+    cleaned_target = (target or "").strip()
+    if not cleaned_target or cleaned_target.startswith("-"):
+        return False, "invalid_target"
+    ts = float(time.time() if now is None else now)
+    if not math.isfinite(ts):
+        return False, "invalid_clock"
+
     try:
-        rec = inspect_fn(target)
+        rec = inspect_fn(cleaned_target)
     except Exception:  # noqa: BLE001
         return False, "inspect_error"
     if not isinstance(rec, dict):
         return False, "inspect_missing"
+
+    target_id = str(rec.get("Id") or rec.get("id") or "").strip()
+    if not target_id:
+        return False, "missing_target_id"
 
     archived = rec.get("Archived") if "Archived" in rec else rec.get("archived")
     if archived is not False:
@@ -209,24 +232,38 @@ def should_promote_to_steer(
     if not isinstance(pending, list) or len(pending) != 0:
         return False, "pending_permissions"
 
-    ts = float(time.time() if now is None else now)
+    # Recipient labels MUST be verified (fail closed when omitted by inspect and labels_fn is absent/failed).
     labels = _extract_labels(rec)
-    if labels is None and labels_fn is not None:
-        target_id = str(rec.get("Id") or rec.get("id") or target).strip()
+    if labels is None:
+        if labels_fn is None:
+            return False, "labels_unavailable"
         try:
             labels = labels_fn(target_id)
         except Exception:  # noqa: BLE001
             return False, "label_check_error"
         if labels is None:
             return False, "label_check_unavailable"
-    if labels is not None:
-        if labels.get("ade.kind", "").strip().lower() == "external-review":
-            return False, "external_review"
-        nosteer = labels.get("ade.nosteer_until", "").strip()
-        if nosteer:
-            until = _parse_iso_utc(nosteer)
-            if until is None or until > ts:
-                return False, "nosteer_until"
+
+    if labels.get("ade.kind", "").strip().lower() == "external-review":
+        return False, "external_review"
+    if "ade.nosteer_until" in labels:
+        until = _parse_iso_utc(labels.get("ade.nosteer_until", ""))
+        if until is None or until > ts:
+            return False, "nosteer_until"
+
+    # Sender external-review check (docs/messaging-architecture.md & Rule 13): external reviewers never steer.
+    eff_sender = (sender_id if sender_id is not None else (proc_env.get("PASEO_AGENT_ID") or "")).strip()
+    if eff_sender:
+        if labels_fn is None:
+            return False, "sender_labels_unavailable"
+        try:
+            sender_labels = labels_fn(eff_sender)
+        except Exception:  # noqa: BLE001
+            return False, "sender_label_check_error"
+        if sender_labels is None:
+            return False, "sender_label_check_unavailable"
+        if sender_labels.get("ade.kind", "").strip().lower() == "external-review":
+            return False, "sender_external_review"
 
     return True, f"temp_steer:{base_prov}"
 
@@ -239,10 +276,14 @@ def default_inspect_and_labels(
 ) -> tuple[Callable[[str], dict[str, Any] | None], Callable[[str], dict[str, str] | None]]:
     proc_env = dict(os.environ if env is None else env)
     proc_env.pop("ADE_REAL_PASEO", None)
+    labels_cache: dict[str, dict[str, str]] | None = None
+    labels_failed = False
 
     def _inspect(target: str) -> dict[str, Any] | None:
+        if not target or target.startswith("-"):
+            return None
         p = subprocess.run(
-            [paseo_bin, "agent", "inspect", target, "--json"],
+            [paseo_bin, "agent", "inspect", "--json", "--", target],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -255,34 +296,42 @@ def default_inspect_and_labels(
         doc = json.loads(p.stdout)
         return doc if isinstance(doc, dict) else None
 
-    def _labels(target_id: str) -> dict[str, str] | None:
-        p = subprocess.run(
-            [paseo_bin, "ls", "--json"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=proc_env,
-            timeout=timeout,
-            check=False,
-        )
-        if p.returncode != 0 or not p.stdout.strip():
+    def _labels(agent_id: str) -> dict[str, str] | None:
+        nonlocal labels_cache, labels_failed
+        if labels_failed:
             return None
-        doc = json.loads(p.stdout)
-        items = doc if isinstance(doc, list) else (doc.get("agents") if isinstance(doc, dict) else None)
-        if not isinstance(items, list):
-            return None
-        for a in items:
-            if not isinstance(a, dict):
-                continue
-            aid = str(a.get("id") or a.get("Id") or "").strip()
-            if aid == target_id:
+        if labels_cache is None:
+            p = subprocess.run(
+                [paseo_bin, "ls", "-g", "--background", "--json"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=proc_env,
+                timeout=timeout,
+                check=False,
+            )
+            if p.returncode != 0 or not p.stdout.strip():
+                labels_failed = True
+                return None
+            doc = json.loads(p.stdout)
+            items = doc if isinstance(doc, list) else (doc.get("agents") if isinstance(doc, dict) else None)
+            if not isinstance(items, list):
+                labels_failed = True
+                return None
+            parsed: dict[str, dict[str, str]] = {}
+            for a in items:
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get("id") or a.get("Id") or "").strip()
+                if not aid:
+                    continue
                 raw = a.get("labels") if "labels" in a else a.get("Labels")
                 if raw is None:
-                    return {}
-                if isinstance(raw, dict):
-                    return {str(k): str(v) for k, v in raw.items()}
-                return None
-        return None
+                    parsed[aid] = {}
+                elif isinstance(raw, dict):
+                    parsed[aid] = {str(k): str(v) for k, v in raw.items()}
+            labels_cache = parsed
+        return labels_cache.get(agent_id)
 
     return _inspect, _labels
 
@@ -290,12 +339,25 @@ def default_inspect_and_labels(
 def rewrite_send_behavior_to_steer(args: list[str]) -> tuple[list[str], bool]:
     """Option-value-aware rewrite of `paseo [agent] send` `--behavior queue` (or omitted) -> `--behavior steer`.
 
-    Never mutates prompt text, operands of other value flags, or anything after `--`.
-    Leaves explicit `--behavior steer` or `--behavior interrupt` untouched (returns `changed=False`).
+    Refuses non-`send` invocations and leaves explicit effective `steer` or `interrupt` untouched
+    (honoring last-flag-wins semantics). Never mutates prompt text, operands of value flags, or
+    tokens after `--`.
     """
     import archived_send_gate as gate  # noqa: PLC0415
 
-    value_opts = set(gate.VALUE_FLAGS) | {"--behavior", "--format", "--home"}
+    parsed = gate.parse_paseo_command(args, shell=False)
+    if parsed.kind != "send" or parsed.behavior not in (None, "queue"):
+        return list(args), False
+
+    value_opts = set(gate.VALUE_FLAGS) | {
+        "--behavior",
+        "--format",
+        "--home",
+        "--host",
+        "-H",
+        "--server",
+        "--config",
+    }
     out: list[str] = []
     i = 0
     send_idx: int | None = None
