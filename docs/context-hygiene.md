@@ -481,7 +481,12 @@ and `~`), compares the totals and the memory, skills and MCP rows with their bud
 `~/.local/state/context-budget/<date>.json`, and sends one `hermes-ping` line on a breach or a rise. `--instruction-lint`
 adds `bin/instruction-lint`'s counts, report-only (over each measured directory, so `~` covers `~/AGENTS.md` and
 `~/.cursor/rules/home-agents.mdc`; or run `bin/instruction-lint --root ~` / pass those paths as FILE args — `~` in a
-FILE expands). Exit 0 ok, 1 breach or rise, 3 a directory it could not measure. It
+FILE expands). `--skill-dirs` (2026-12-10, issue #1454) adds a read-only cross-TUI skill-directory audit over
+`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.gemini/skills`, and `~/.local/share/skill-everywhere/skills`
+(`CONTEXT_BUDGET_HOME` overrides `~` in tests), reporting entry/valid/dir/dangling counts and capped (`<= 16 KiB` non-blocking
+read) YAML frontmatter bytes without altering the exit code or sending standalone pings; `--skill-dirs-only` runs only that
+audit without calling `claude`, writing state, or pinging (exiting 0 when clean, 1 when dangling symlinks or `> 100` valid skills
+are present). Exit 0 ok, 1 breach or rise, 3 a directory it could not measure. It
 runs nightly as a Paseo schedule (J3): the `paseo schedule create` line is in the script's module docstring; the launchd job and its
 `install`/`uninstall` subcommands were removed 2026-11-06 (E5). Tests: `tests/test_context_budget_check.py`.
 
