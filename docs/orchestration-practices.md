@@ -216,7 +216,7 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
 6. **Use the queue for routine notices.** Queue one message per logical request and track its receipt.
    Class 3 acks/telemetry wait until idle, while aged Class 1 (`120 s`) and batched Class 2 (`240–300 s`)
    requests promote to cooperative tool-boundary soft steer (or ADE's `PostToolUse` doorbell on non-steerable
-   providers, never `session.interrupt()`) per [the messaging policy](messaging-architecture.md) (`2026-12-10`). When an ACK deadline expires,
+   providers, never `session.interrupt()`) per [the messaging policy](messaging-architecture.md) (`2026-12-10`, pending daemon/hook implementation; until live, queued sends stay queued). When an ACK deadline expires,
    reconcile the receipt and inspect the recipient before considering the one idle-only reminder in section 5a.
    A timeout leaves the submission outcome unknown.
 
@@ -319,7 +319,7 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    Send at most one short, idle-only queued reminder referring to the original message ID, after verifying
    the recipient is unarchived and has no pending card. Leave Class 3 messages queued while it runs; apply
    the 4-class `max_queue_wait` tool-boundary soft-steer / `PostToolUse` doorbell promotion rules (`120 s`
-   blocking, `240–300 s` batched async) in [the messaging policy](messaging-architecture.md) (`2026-12-10`).
+   blocking, `240–300 s` batched async) in [the messaging policy](messaging-architecture.md) (`2026-12-10`, pending daemon/hook implementation).
    Hold for pending cards or unreadable state. Route a 30-minute operator-facing SLA breach to the standing
    watcher with a `WAITING: peer-ack …` line and its bound. The watcher evaluates paging the operator.
 3. Ask for a named acknowledgment on first contact and whenever delivery matters. Use

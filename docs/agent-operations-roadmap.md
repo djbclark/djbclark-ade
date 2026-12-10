@@ -1,6 +1,6 @@
 # Agent operations roadmap: names, attention, delivery, and cleanup
 
-**Status:** proposed design, 2026-12-08. This document records the operator's connected roadmap; it does not claim that
+**Status:** proposed design, 2026-12-08 (amended 2026-12-10 for ratified 4-class queue-to-steer and Plan C/F execution rulings). This document records the operator's connected roadmap; it does not claim that
 the proposed observer, queue API, or unattended lifecycle actions are implemented. Paseo owns daemon-level queue behavior.
 
 - **Already shipped in `djbclark-ade`:** `ade-window-name`, `ade_ws_autoname.py`, `docs/workspace-layout.md` box/label
@@ -57,8 +57,10 @@ inspectable queue, not a repeated alert; resolve them when the agent resumes or 
 Paseo's daemon must expose a reliable queue API/event for pending agent-to-agent messages and PR `change-request-update`
 messages, plus a safe idle/readiness signal. On a recipient's idle transition, drain eligible messages in order with
 stable message IDs and receipts. A queued status means admitted, not delivered; preserve named ACKs and idempotence.
-Do not trigger a steer while the recipient has an active turn or while its provider adapter has unfinished tools,
-compaction, or readiness gates.
+Do not invoke destructive `replaceRunning` / `session.interrupt()`, do not steer Class 3 messages, and do not promote or
+deliver a steer while a provider adapter is mid-tool-execution, inside Codex native `Compact`, on a non-steerable
+adapter (use ADE's `PostToolUse` doorbell instead), while a permission or `ask_question`/`elicitation:*` card is open,
+or while an `ade.nosteer_until` lease holds.
 
 A 2026-12-08 Antigravity queue stall is the motivating case: several queued PR `change-request-update` notifications
 remained held in the queue UI until manually nudged. Keep two separate upstream/fork tracks distinct: the earlier Fork 7

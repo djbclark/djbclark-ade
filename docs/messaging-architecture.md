@@ -51,9 +51,9 @@ answer another top-level peer's `[agent_needs_permission]` notification or call
 
 ## Eligible local control
 
-Use `steer` only for a local, authenticated request with one of the following
-authorities and a concrete consequence the recipient can still prevent before
-its turn ends.
+Use immediate Class 0 `steer` only for a local, authenticated request with one
+of the following authorities and a concrete consequence the recipient can still
+prevent before its turn ends.
 
 | Authority | Scope |
 |---|---|
@@ -64,17 +64,20 @@ its turn ends.
 
 For both Class 0 local control and aged Class 1 (`120 s`) / Class 2 (`240–300 s`,
 batched) promotions, inspect the live recipient and verify native tool-boundary
-steer capability (Claude Code, Codex outside `Compact`, Pi), no pending permission
-or `ask_question`/`elicitation:*` card (`PendingPermissions == []`), and no
-unexpired `ade.nosteer_until=<UTC>` critical-section lease. An external reviewer
-(`ade.kind=external-review`) has no steer authority. For non-steerable adapters
-or phases (`antigravity` until non-aborting steer exists; Codex during `Compact`),
-never invoke `session.interrupt()`; instead, ADE's `PostToolUse` hook /
-`ade-doorbell` `{inbox}` check surfaces aged Class 0/1/2 messages inside tool
-output at the next tool call. If any check is unavailable or fails, keep the
-request queued or use the applicable operator route. A recipient checks its next
-mutation against the control request at a safe checkpoint. The sender still
-needs the named ACK.
+steer capability (Claude Code, Codex outside `Compact`, Pi), **check ownership**
+(Class 0 `control` requires verified `ade.lead` lineage), verify no pending
+permission or `ask_question`/`elicitation:*` card (`PendingPermissions == []`),
+and verify no unexpired `ade.nosteer_until=<UTC>` critical-section lease. An
+external reviewer (`ade.kind=external-review`) has no steer authority. For
+non-steerable adapters or phases (`antigravity` until non-aborting steer exists;
+Codex during `Compact`), never invoke `session.interrupt()`; instead, ADE's
+`PostToolUse` hook / `ade-doorbell` `{inbox}` check enforces the exact same
+`PendingPermissions == []`, `ade.nosteer_until`, non-`external-review`, and
+non-Cloud/NATS/Holepunch/GitHub exclusions before surfacing aged Class 0/1/2
+messages inside tool output at the next tool call. If any check is unavailable
+or fails, keep the request queued or use the applicable operator route. A
+recipient checks its next mutation against the control request at a safe
+checkpoint. The sender still needs the named ACK.
 
 Cloud, NATS, Holepunch and GitHub messages never trigger steer, including fleet
 NATS controls. Enforce authorized fleet holds at existing mutation gates such
