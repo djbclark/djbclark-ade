@@ -108,7 +108,7 @@ GOOD_SHA = "a" * 40
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 46
+    assert len(by_id) == 65
     messaging = by_id["paseo-agent-message-queue-defaults"]
     assert messaging["commit"] == "b26c8fc52c70bef5175a74c061a1cd1be5d6c897"
     assert messaging["status"] == "carried"
@@ -126,8 +126,8 @@ def test_shipped_registry_is_valid():
     assert disable_updates["component"] == "paseo"
     assert disable_updates["repo"] == "frdminc/paseo"
     assert disable_updates["commit"] == "5094601c6eab854c5a70efb56cd4a0d5ee06b2a8"
-    assert disable_updates["targets"] == ["desktop-build-10"]
-    assert disable_updates["status"] == "queued"
+    assert disable_updates["targets"] == ["desktop-build-12"]
+    assert disable_updates["status"] == "carried"
     pi_goal_pace = by_id["pi-goal-pace-continuations"]
     assert pi_goal_pace["component"] == "pi-goal"
     assert pi_goal_pace["repo"] == "djbclark/pi-goal"
@@ -152,7 +152,7 @@ def test_shipped_registry_is_valid():
     assert b8_ordering["branch"] == "fix/shared-ordering-9830-followup"
     assert b8_ordering["expected_head"] == "77366a9e661524166b21f1bf3d09d63f8a1b5fc0"
     assert b8_ordering["targets"] == ["desktop-build-8", "android-build-8"]
-    assert b8_ordering["status"] == "landed:9"
+    assert b8_ordering["status"] == "carried"
     assert b8_ordering["trial_required"] is False
     hermes_goal = by_id["hermes-acp-goal-parity"]
     assert hermes_goal["component"] == "hermes-agent"
@@ -167,9 +167,9 @@ def test_shipped_registry_is_valid():
     assert hermes_failed["status"] == "carried"
     assert hermes_failed["targets"] == ["macos-build-1"]
     for b7_id, sha, expected_status in (
-        ("paseo-antigravity-deferred-queue-deadlock", "1fcce9eeb3144835202f2e08e49d66db5d1e81ce", "landed:7"),
+        ("paseo-antigravity-deferred-queue-deadlock", "c8509dd99884a250df4127bd60771f51a03a5865", "carried"),
         ("paseo-durable-agent-message-inbox", "d54aa8ef811fa36ad8da50344cba0e3e13cefae2", "upstreamed"),
-        ("paseo-antigravity-neutralize-slash-commands", "3c144b1a7539745eaaaa0461f35c5cdc029b0258", "landed:7"),
+        ("paseo-antigravity-neutralize-slash-commands", "5113b2271c35d0c11d84bc6e98b90f0ac6a48a1c", "carried"),
     ):
         assert by_id[b7_id]["targets"] == ["desktop-build-7", "android-build-7"]
         assert by_id[b7_id]["status"] == expected_status
@@ -182,13 +182,14 @@ def test_shipped_registry_is_valid():
         ("paseo-pi-history-unlinked-metadata", "07709a9651ebdd6ae10abf5dcf84c318ed86845f"),
     ):
         assert by_id[b7_commit_id]["targets"] == ["desktop-build-7", "android-build-7"]
-        assert by_id[b7_commit_id]["status"] == "landed:7"
+        assert by_id[b7_commit_id]["status"] == "upstreamed"
         assert by_id[b7_commit_id]["commit"] == sha
     assert by_id["paseo-non-agent-message-queue"]["order"] < by_id["paseo-durable-agent-message-inbox"]["order"]
     assert by_id["paseo-batch-unistyles-web"]["pr"] == 10605
     assert by_id["paseo-batch-unistyles-web"]["status"] == "dropped"
+    assert by_id["paseo-defer-mermaid-runtime"]["pr"] == 10494
+    assert by_id["paseo-defer-mermaid-runtime"]["status"] == "upstreamed"
     for pid, pr_num in (
-        ("paseo-defer-mermaid-runtime", 10494),
         ("paseo-defer-web-terminal", 10497),
         ("paseo-release-inactive-decks", 10234),
         ("paseo-cached-chat-timeline-sync", 10653),
@@ -199,16 +200,20 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-unistyles-cssom-portal-perf"]["status"] == "upstreamed"
     assert by_id["paseo-ws-chunked-transfers"]["pr"] == 10651
     assert by_id["paseo-ws-chunked-transfers"]["status"] == "upstreamed"
-    assert by_id["paseo-ws-permessage-deflate"]["pr"] == 10622
-    assert by_id["paseo-ws-permessage-deflate"]["targets"] == ["desktop-build-5"]
-    assert by_id["paseo-ws-permessage-deflate"]["status"] == "landed:5"
+    assert by_id["paseo-ws-permessage-deflate"]["pr"] == 12800
+    assert by_id["paseo-ws-permessage-deflate"]["expected_head"] == "864c8a4cb5340109139f784a19dbec327074a7b8"
+    assert by_id["paseo-ws-permessage-deflate"]["targets"] == ["desktop-build-13"]
+    assert by_id["paseo-ws-permessage-deflate"]["status"] == "carried"
     assert by_id["paseo-ws-permessage-deflate"]["trial_required"] is False
-    for pid, pr_num in (
-        ("paseo-defer-archived-snapshots", 10664),
-        ("paseo-slow-plugin-rpc-names", 10074),
-    ):
-        assert by_id[pid]["pr"] == pr_num and by_id[pid]["targets"] == ["desktop-build-4"]
-        assert by_id[pid]["status"] == "landed:4" and by_id[pid]["trial_required"] is False
+    assert by_id["paseo-defer-archived-snapshots"]["pr"] == 10664
+    assert by_id["paseo-defer-archived-snapshots"]["expected_head"] == "fb7ed34e9f6434c7526107d0a59a4a210a89129f"
+    assert by_id["paseo-defer-archived-snapshots"]["targets"] == ["desktop-build-13"]
+    assert by_id["paseo-defer-archived-snapshots"]["status"] == "carried"
+    assert by_id["paseo-defer-archived-snapshots"]["trial_required"] is False
+    assert by_id["paseo-slow-plugin-rpc-names"]["pr"] == 10074
+    assert by_id["paseo-slow-plugin-rpc-names"]["targets"] == ["desktop-build-4"]
+    assert by_id["paseo-slow-plugin-rpc-names"]["status"] == "landed:4"
+    assert by_id["paseo-slow-plugin-rpc-names"]["trial_required"] is False
     assert by_id["paseo-unistyles-cssom-portal-perf"]["expected_head"] == "efd819959ef0113a1dc23af7bfe2db889725e703"
     assert "58.9s->3.7s" in by_id["paseo-ws-permessage-deflate"]["notes"]
     assert "cfcf0dc7d11957199730d6722653e729cfa571b2" in by_id["paseo-ws-chunked-transfers"]["notes"]
@@ -225,10 +230,11 @@ def test_shipped_registry_is_valid():
         assert by_id[b4_id]["status"] == "landed:4"
         assert "hold" not in by_id[b4_id]
         assert by_id[b4_id]["commit"] == sha
-    assert by_id["paseo-settings-search"]["pr"] == 9875
-    assert by_id["paseo-settings-search"]["expected_head"] == "084d2be0cc12e38bb961684bf45fac7de34e50c6"
-    assert by_id["paseo-settings-search"]["targets"] == ["desktop-build-5", "android-build-5"]
-    assert by_id["paseo-settings-search"]["status"] == "landed:5"
+    assert by_id["paseo-settings-search"]["repo"] == "frdminc/paseo"
+    assert by_id["paseo-settings-search"]["branch"] == "restore-settings-search-9875"
+    assert by_id["paseo-settings-search"]["expected_head"] == "abae01e058b9957a55bcf1b1900ce5d41e2249ae"
+    assert by_id["paseo-settings-search"]["targets"] == ["desktop-build-13", "android-build-13"]
+    assert by_id["paseo-settings-search"]["status"] == "carried"
     assert by_id["paseo-settings-search"]["trial_required"] is False
     assert by_id["paseo-tab-deep-links"]["branch"] == "feat/tab-deep-links"
     assert by_id["paseo-tab-deep-links"]["expected_head"] == "bc244df242f7c55672bdc2b227ea873c66c1ccf9"
@@ -245,44 +251,39 @@ def test_shipped_registry_is_valid():
     codex_pid = by_id["paseo-codex-parent-agent-id"]
     assert codex_pid["pr"] == 10768
     assert codex_pid["expected_head"] == "73967f6fb33e476ed602f05f1f067bb767b4ed80"
-    assert codex_pid["targets"] == ["desktop-build-4", "android-build-4"]
-    assert codex_pid["status"] == "landed:4" and codex_pid["trial_required"] is False
+    assert codex_pid["targets"] == ["desktop-build-13"]
+    assert codex_pid["status"] == "carried" and codex_pid["trial_required"] is False
     assert "0b243cc19ab37dedb65865fdca51ec5b93692ca3" in codex_pid["notes"]
-    for pid in (
-        "paseo-settings-search",
-        "paseo-ws-permessage-deflate",
-        "paseo-reveal-pin-active-workspace",
-    ):
-        assert by_id[pid]["status"] == "landed:5"
-        assert "1e6f6023af886dc24cfb8612780dfec7486aaee6" in by_id[pid]["notes"]
-        if "android-build-5" in by_id[pid]["targets"]:
-            assert "fork-android-v0.18.1-r1" in by_id[pid]["notes"]
+    assert by_id["paseo-reveal-pin-active-workspace"]["status"] == "landed:5"
+    assert "1e6f6023af886dc24cfb8612780dfec7486aaee6" in by_id["paseo-reveal-pin-active-workspace"]["notes"]
+    assert "fork-android-v0.18.1-r1" in by_id["paseo-reveal-pin-active-workspace"]["notes"]
     for pid in (
         "paseo-daemon-status-capabilities",
         "paseo-agent-id-search-p2-fixes",
-        "paseo-defer-mermaid-runtime",
         "paseo-defer-web-terminal",
         "paseo-release-inactive-decks",
         "paseo-cached-chat-timeline-sync",
-        "paseo-defer-archived-snapshots",
         "paseo-slow-plugin-rpc-names",
         "paseo-android-idle-repaints",
         "paseo-tab-deep-links",
-        "paseo-codex-parent-agent-id",
     ):
         assert by_id[pid]["status"] == "landed:4"
         assert "6bde761055a4a75ef34ef1887a8cf11cb88b18cc" in by_id[pid]["notes"]
         if "android-build-4" in by_id[pid]["targets"]:
             assert "fork-android-v0.17.5-r1" in by_id[pid]["notes"]
     assert by_id["paseo-pi-permission-selected-action"]["order"] < by_id["paseo-pi-ask-user-question-scope"]["order"]
-    assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"]
+    assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"] is False
     assert by_id["paseo-sync-sidebar-order"]["targets"] == ["desktop-build-2", "android-build-2"]
+    assert by_id["paseo-sync-sidebar-order"]["status"] == "carried"
+    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "69ec526b8063f476421f458878577a5bbb10901b"
     assert "android-build-2" in by_id["paseo-sync-sidebar-order"]["notes"]
     assert "local_path" not in by_id["paseo-about-fork-marker"]
     assert by_id["paseo-about-fork-marker"]["repo"] == "frdminc/paseo"
     assert "local only" not in by_id["paseo-about-fork-marker"]["notes"]
+    assert by_id["paseo-workspace-id-search"]["targets"] == ["desktop-build-12", "android-build-12"]
+    assert by_id["paseo-workspace-id-search"]["status"] == "carried"
+    assert by_id["paseo-workspace-id-search"]["upstream"] == "https://github.com/getpaseo/paseo/discussions/10120"
     for pid in (
-        "paseo-workspace-id-search",
         "paseo-sidebar-nav-divider",
         "worktree-setup-sharp-global-libvips",
         "paseo-shift-drag-copy",
@@ -291,9 +292,12 @@ def test_shipped_registry_is_valid():
         assert by_id[pid]["targets"] == ["desktop-build-12"]
         assert by_id[pid]["status"] == "carried"
         assert "hold" not in by_id[pid]
+    assert by_id["paseo-pi-ask-user-question-scope"]["upstream"] == "https://github.com/getpaseo/paseo/pull/12403"
+    assert by_id["worktree-setup-sharp-global-libvips"]["upstream"] == "https://github.com/getpaseo/paseo/pull/10636"
     assert by_id["worktree-setup-sharp-global-libvips"]["commit"] == "b21068d965e144963e54ac9ab617c4e504887a2a"
     sharp_windows = by_id["worktree-setup-sharp-windows"]
     assert sharp_windows["status"] == "carried"
+    assert sharp_windows["upstream"] == "https://github.com/getpaseo/paseo/pull/10636"
     assert sharp_windows["targets"] == by_id["worktree-setup-sharp-global-libvips"]["targets"]
     assert sharp_windows["order"] > by_id["worktree-setup-sharp-global-libvips"]["order"]
     assert sharp_windows["commit"] == "ddb397eb92b725d5dbf504290458cf99fc656df2"
@@ -301,6 +305,7 @@ def test_shipped_registry_is_valid():
     shift_followups = by_id["paseo-shift-drag-copy"]
     assert shift_base["commit"] == "1dab838eefbff68959bddb1665cfefd99e23d296"
     assert shift_base["status"] == "carried"
+    assert shift_base["upstream"] == "https://github.com/getpaseo/paseo/pull/11500"
     assert shift_base["targets"] == shift_followups["targets"]
     assert shift_base["order"] < shift_followups["order"]
     assert shift_followups["expected_head"] == "637d432a6cd9b417da943e472de6454e3ef28db1"
@@ -320,7 +325,49 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-android-fork-release"]["status"] == "landed:2"
     assert "fork-android-v0.17.3-r2" in by_id["paseo-android-fork-release"]["notes"]
     assert by_id["paseo-about-fork-marker"]["status"] == "landed:2"
-    assert by_id["paseo-sync-sidebar-order"]["status"] == "landed:2"
+    for pid, pr_num, sha, targets in (
+        ("paseo-agent-permission-boundary", 16, "f32e52e1beeb444e817bedf350dbf27b6d604ce8", ["desktop-build-13"]),
+        ("paseo-codex-compact-rejected-input-recovery", 17, "8de4d364176981a215bbdfde2a12aef82eb75864", ["desktop-build-13"]),
+        ("paseo-stop-hold-inbox-auto-drain", 18, "bb77b2d9d4a184b41155553e36495312556f36e0", ["desktop-build-13"]),
+        ("paseo-soft-steer-queue-readiness", 19, "3b282de3124d2545e87d300f3b451e770e523202", ["desktop-build-13"]),
+        ("paseo-github-rest-quota-hygiene", 20, "db7bd2257c6524a4c10906b6ae7c22406902963c", ["desktop-build-13"]),
+        ("paseo-question-choice-numbering", 21, "4924cff44bcbdefc4ca9925cd664d7c964718513", ["desktop-build-13", "android-build-13"]),
+        ("paseo-operator-create-provenance", 22, "d879746cf499a2da994ee3b28a9840f34a33c09a", ["desktop-build-13"]),
+    ):
+        entry = by_id[pid]
+        assert entry["repo"] == "frdminc/paseo"
+        assert entry["pr"] == pr_num
+        assert entry["expected_head"] == sha
+        assert entry["targets"] == targets
+        assert entry["status"] == "carried"
+        assert "frdminc/paseo/pull/" not in (entry.get("upstream") or "")
+    for pid, branch, sha, targets in (
+        ("paseo-title-source-lock-hooks", "restore-title-source-11782", "fc4fb4156f96b03431f531cc8143e24beac5d4c0", ["desktop-build-13", "android-build-13"]),
+        ("paseo-git-plugin-install-ref", "restore-git-ref-9665", "df48123e2068a8d7c77691d3d46c104a1e0d62bf", ["desktop-build-13"]),
+        ("paseo-unistyles-3-8-0", "restore-unistyles-12796", "701328fb083b8f2403c39d3ebd9f6b9c635ebd17", ["desktop-build-13", "android-build-13"]),
+    ):
+        entry = by_id[pid]
+        assert entry["repo"] == "frdminc/paseo"
+        assert entry["branch"] == branch
+        assert entry["expected_head"] == sha
+        assert entry["targets"] == targets
+        assert entry["status"] == "carried"
+    for pid, pr_num, sha in (
+        ("paseo-archived-agent-message-resurrection", 11783, "cb66c573f1b3d8a5fe4ffe420c78a1a943cdb536"),
+        ("paseo-archived-agent-restore-rollback", 11907, "44af850d63e8ece97f54d6d7b18af59b83b213a2"),
+        ("paseo-workspace-pin-prune-grouping", 11781, "ddd3859aeb9ae76475e66e743f3a3361efac6126"),
+        ("paseo-mcp-sourceless-queue-guidance", 12431, "0181e9e9d0322de0d69f981861cc33a341496978"),
+        ("paseo-plugin-compile-cache", 12798, "0fd97bbd972e04cdcd6e64c4ad241ee63b913107"),
+        ("paseo-startup-skill-sync-links", 8542, "a15dffc90e9d451846f94cb09e7bb2072d474826"),
+        ("paseo-attach-json-stream", 12359, "845eb73eb40ddf29187a4c44c329533991684f50"),
+        ("paseo-freehand-provider-plugin", 12553, "47361914df0db6a7a438b51362050b26098c3a7e"),
+        ("paseo-dev-home-skill-pin", 7817, "db8f4dd6557e8d12c82d6a91ca3a8f746ebce21d"),
+    ):
+        entry = by_id[pid]
+        assert entry["repo"] == "getpaseo/paseo"
+        assert entry["pr"] == pr_num
+        assert entry["expected_head"] == sha
+        assert entry["status"] == "carried"
 
 
 
