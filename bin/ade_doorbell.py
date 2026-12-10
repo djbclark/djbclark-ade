@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import errno
+import glob
 import json
 import math
 import os
+import re
 import shlex
 import stat
 import sys
@@ -14,6 +16,11 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: built-in sensitive patterns still apply
+    tomllib = None
 
 import ade_coord
 import ade_paseo_client as paseo_client
@@ -32,6 +39,13 @@ CLASS_WAIT_SECONDS: dict[int, int | None] = {
 VALID_AUTHORITIES = frozenset({"control", "safety", "unstick", "operator"})
 VALID_ORIGIN_TRANSPORTS = frozenset({"local", "cloud", "nats", "holepunch", "github"})
 NON_STEERABLE_PROVIDER_PREFIXES = ("antigravity", "hermes")
+DEFAULT_SENSITIVE_IDS: tuple[str, ...] = ()
+DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
+    "injection", "triage", "review-pr", "pr-review", "adversary",
+)
+MAX_SENSITIVE_PATTERNS = 64
+MAX_SENSITIVE_TITLE = 256
+MAX_PASEO_RECORD_BYTES = 2 * 1024 * 1024
 
 
 class DoorbellError(RuntimeError):
@@ -141,9 +155,114 @@ def extract_labels(info: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
-def is_external_review(info: Mapping[str, Any]) -> bool:
+def _peer_trust_config_path() -> Path:
+    override = os.environ.get("ADE_PEER_TRUST_CONFIG")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent.parent / "config" / "peer-trust.toml"
+
+
+def _peer_trust_sensitive_config() -> tuple[set[str], list[re.Pattern[str]]]:
+    """Return (ids, compiled title regexes) matching claude/hooks/peer_trust_gate.py.
+
+    Any problem reading or parsing config/peer-trust.toml falls back to the built-in
+    defaults so the external-review exclusion never silently disappears.
+    """
+    ids: set[str] = set(DEFAULT_SENSITIVE_IDS)
+    patterns: list[str] = list(DEFAULT_SENSITIVE_PATTERNS)
+    if tomllib is not None:
+        try:
+            with open(_peer_trust_config_path(), "rb") as fh:
+                section = tomllib.load(fh).get("sensitive")
+            if isinstance(section, dict):
+                got_ids = section.get("ids")
+                got_patterns = section.get("title_patterns")
+                if isinstance(got_ids, list):
+                    ids = {
+                        str(i).strip().lower()
+                        for i in got_ids[:MAX_SENSITIVE_PATTERNS]
+                        if isinstance(i, str) and i.strip()
+                    }
+                if isinstance(got_patterns, list):
+                    patterns = [
+                        p
+                        for p in got_patterns[:MAX_SENSITIVE_PATTERNS]
+                        if isinstance(p, str) and p
+                    ]
+        except Exception:  # noqa: BLE001 - unreadable/invalid config falls back to built-in defaults
+            ids = set(DEFAULT_SENSITIVE_IDS)
+            patterns = list(DEFAULT_SENSITIVE_PATTERNS)
+    compiled: list[re.Pattern[str]] = []
+    for pattern in patterns:
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error:
+            continue
+    if not compiled and not ids:
+        compiled = [re.compile(p, re.IGNORECASE) for p in DEFAULT_SENSITIVE_PATTERNS]
+    return ids, compiled
+
+
+def _paseo_agent_record(ident: str) -> tuple[str, dict[str, str]]:
+    """Read (title, labels) from Paseo's local agent state file without blocking or following symlinks."""
+    try:
+        canonical = agent_id(ident)
+    except DoorbellError:
+        return "", {}
+    paseo_home_env = os.environ.get("PASEO_HOME")
+    paseo_home = Path(paseo_home_env).expanduser() if paseo_home_env else Path.home() / ".paseo"
+    pattern = os.path.join(glob.escape(str(paseo_home)), "agents", "*", canonical + ".json")
+    try:
+        paths = sorted(glob.glob(pattern))
+    except OSError:
+        return "", {}
+    for path in paths:
+        fd = -1
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_PASEO_RECORD_BYTES:
+                continue
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                fd = -1
+                data = json.loads(fh.read(MAX_PASEO_RECORD_BYTES))
+            if not isinstance(data, dict) or str(data.get("id") or canonical) != canonical:
+                continue
+            raw_labels = data.get("labels")
+            labels = (
+                {str(k): str(v) for k, v in raw_labels.items()}
+                if isinstance(raw_labels, dict)
+                else {}
+            )
+            title = data.get("title")
+            return title if isinstance(title, str) else "", labels
+        except (OSError, ValueError, RecursionError):
+            continue
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    return "", {}
+
+
+def is_external_review(info: Mapping[str, Any], *, ident: str | None = None) -> bool:
+    """True when the agent is external-security-sensitive by label, peer-trust ID, or title pattern."""
     labels = extract_labels(info)
-    return labels.get("ade.kind") == "external-review"
+    if labels.get("ade.kind") == "external-review":
+        return True
+    resolved_id = ident if isinstance(ident, str) and ident else (
+        info.get("id") if isinstance(info.get("id"), str) else None
+    )
+    ids, patterns = _peer_trust_sensitive_config()
+    if resolved_id and resolved_id.lower() in ids:
+        return True
+    record_title, record_labels = _paseo_agent_record(resolved_id) if resolved_id else ("", {})
+    if record_labels.get("ade.kind") == "external-review":
+        return True
+    titles: list[str] = []
+    for candidate in (info.get("title"), info.get("name"), record_title):
+        if isinstance(candidate, str) and candidate:
+            titles.append(candidate)
+    return any(p.search(t[:MAX_SENSITIVE_TITLE]) for p in patterns for t in titles)
 
 
 def has_control_lineage(sender: str, sender_info: Mapping[str, Any],
@@ -259,13 +378,27 @@ def send_request(
     def recorded() -> dict:
         private_dir(folder)
         request = read_record(request_path)
-        for key, val in common.items():
+        legacy_v1 = (
+            "delivery_class" not in request
+            and "origin_transport" not in request
+            and "max_queue_wait_s" not in request
+            and "authority" not in request
+        )
+        for key in ("schema_version", "id", "sender", "requested_target"):
+            val = common[key]
             if type(request.get(key)) is bool or request.get(key) != val:
                 raise DoorbellError("request UUID already belongs to different content")
-        if authority is None and request.get("authority") is not None:
+        req_delivery_class = 2 if legacy_v1 else request.get("delivery_class")
+        req_origin_transport = "local" if legacy_v1 else request.get("origin_transport")
+        req_wait = CLASS_WAIT_SECONDS[2] if legacy_v1 else request.get("max_queue_wait_s")
+        req_authority = None if legacy_v1 else request.get("authority")
+        if type(req_delivery_class) is bool or req_delivery_class != delivery_class:
             raise DoorbellError("request UUID already belongs to different content")
-        existing_wait = request.get("max_queue_wait_s")
-        if isinstance(existing_wait, bool) or existing_wait != resolved_wait:
+        if type(req_origin_transport) is bool or req_origin_transport != origin_transport:
+            raise DoorbellError("request UUID already belongs to different content")
+        if type(req_authority) is bool or req_authority != authority:
+            raise DoorbellError("request UUID already belongs to different content")
+        if isinstance(req_wait, bool) or req_wait != resolved_wait:
             raise DoorbellError("request UUID already belongs to different content")
         if request.get("prompt") != prompt:
             raise DoorbellError("request UUID already belongs to different content")
@@ -289,7 +422,7 @@ def send_request(
     if target_info.get("pendingPermissions") != []:
         raise DoorbellError("recipient has a pending card or unavailable permission state")
     if delivery_class == 0:
-        if is_external_review(sender_info) or is_external_review(target_info):
+        if is_external_review(sender_info, ident=sender) or is_external_review(target_info, ident=target):
             raise DoorbellError("external-review agents cannot send or receive Class 0 control requests")
         if authority == "control" and not has_control_lineage(sender, sender_info, target, target_info):
             raise DoorbellError("Class 0 control authority requires verified ade.lead lineage")
@@ -388,7 +521,7 @@ def check_inbox(
         labels = extract_labels(recipient_info)
     except DoorbellError:
         return {"eligible": False, "reason": "invalid_labels", "agent_id": recipient, "items": []}
-    if labels.get("ade.kind") == "external-review":
+    if is_external_review(recipient_info, ident=recipient):
         return {"eligible": False, "reason": "external_review", "agent_id": recipient, "items": []}
     if "ade.nosteer_until" in labels:
         until = parse_utc_iso(labels["ade.nosteer_until"])
@@ -480,7 +613,7 @@ def check_inbox(
             skipped += 1
             continue
         try:
-            if is_external_review(sender_info):
+            if is_external_review(sender_info, ident=sender):
                 continue
             if delivery_class == 0 and authority == "control":
                 if not has_control_lineage(sender, sender_info, recipient, recipient_info):

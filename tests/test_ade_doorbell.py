@@ -32,6 +32,8 @@ class Daemon:
         self.calls = []
         self.cards = {}
         self.labels = {}
+        self.titles = {}
+        self.names = {}
         self.providers = {}
         self.compacting = {}
         self.can_steer = {}
@@ -51,6 +53,10 @@ class Daemon:
             "labels": self.labels.get(ident, {}),
             "provider": self.providers.get(ident, "antigravity/gemini-4-neon"),
         }
+        if ident in self.titles:
+            info["title"] = self.titles[ident]
+        if ident in self.names:
+            info["name"] = self.names[ident]
         if ident in self.compacting:
             info["isCompacting"] = self.compacting[ident]
         if ident in self.can_steer:
@@ -79,6 +85,8 @@ class Daemon:
 def world(tmp_path, monkeypatch):
     root = (tmp_path / "private state").resolve()
     daemon = Daemon(root)
+    monkeypatch.setenv("PASEO_HOME", str(tmp_path / "paseo-home"))
+    monkeypatch.delenv("ADE_PEER_TRUST_CONFIG", raising=False)
     monkeypatch.setattr(bell.ade_coord, "role_for", lambda _: None)
     monkeypatch.setattr(bell.ade_send_guard, "guard", lambda target, **_: bell.ade_send_guard.Decision("pass", target))
     return root, daemon
@@ -371,3 +379,102 @@ def test_r2_security_hardening_and_edge_cases(world, monkeypatch):
     ordered = bell.check_inbox(root, daemon, TARGET, now=T0 + timedelta(seconds=300), mark_surfaced=False)
     ids = [i["id"] for i in ordered["items"]]
     assert ids.index(REQUEST_3) < ids.index(REQUEST_2)
+
+
+def test_peer_trust_sensitive_classifier_blocks_titles_ids_and_offline_records(world, tmp_path, monkeypatch):
+    root, daemon = world
+    bell.send_request(root, daemon, SENDER, TARGET, "c1", REQUEST, delivery_class=1, now=T0)
+    due = T0 + timedelta(seconds=180)
+
+    # Title matching config/peer-trust.toml [sensitive].title_patterns blocks both send_request Class 0 and check_inbox
+    daemon.titles[TARGET] = "PR adversary reviewer"
+    with pytest.raises(bell.DoorbellError, match="external-review"):
+        bell.send_request(root, daemon, SENDER, TARGET, "stop", REQUEST_2,
+                          delivery_class=0, authority="safety", now=T0)
+    res = bell.check_inbox(root, daemon, TARGET, now=due)
+    assert res["eligible"] is False and res["reason"] == "external_review" and res["items"] == []
+    daemon.titles.clear()
+
+    # Sender title matching peer-trust pattern blocks surfacing and Class 0 sends
+    daemon.names[SENDER] = "GitHub injection triage"
+    with pytest.raises(bell.DoorbellError, match="external-review"):
+        bell.send_request(root, daemon, SENDER, TARGET, "stop", REQUEST_2,
+                          delivery_class=0, authority="safety", now=T0)
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["items"] == []
+    daemon.names.clear()
+
+    # Explicit [sensitive].ids in ADE_PEER_TRUST_CONFIG blocks even with neutral title/labels
+    cfg = tmp_path / "peer-trust.toml"
+    cfg.write_text(f'[sensitive]\nids = ["{SENDER}"]\ntitle_patterns = ["adversary"]\n', encoding="utf-8")
+    monkeypatch.setenv("ADE_PEER_TRUST_CONFIG", str(cfg))
+    with pytest.raises(bell.DoorbellError, match="external-review"):
+        bell.send_request(root, daemon, SENDER, TARGET, "stop", REQUEST_2,
+                          delivery_class=0, authority="safety", now=T0)
+    assert bell.check_inbox(root, daemon, TARGET, now=due)["items"] == []
+    monkeypatch.delenv("ADE_PEER_TRUST_CONFIG", raising=False)
+
+    # Offline Paseo agent record under PASEO_HOME/agents/*/ID.json catches label/title omitted from live fetch_agent
+    paseo_agents = tmp_path / "paseo-home" / "agents" / "wks_1"
+    paseo_agents.mkdir(parents=True)
+    (paseo_agents / f"{TARGET}.json").write_text(
+        json.dumps({"id": TARGET, "title": "regular", "labels": {"ade.kind": "external-review"}}),
+        encoding="utf-8",
+    )
+    res = bell.check_inbox(root, daemon, TARGET, now=due)
+    assert res["eligible"] is False and res["reason"] == "external_review" and res["items"] == []
+
+
+def test_legacy_v1_request_replays_cleanly_on_retry(world):
+    root, daemon = world
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = root / REQUEST
+    folder.mkdir(mode=0o700)
+    legacy_request = {
+        "schema_version": 1,
+        "id": REQUEST,
+        "sender": SENDER,
+        "requested_target": TARGET,
+        "target": TARGET,
+        "prompt": "legacy prompt",
+        "ack_path": str(folder / "ack.json"),
+    }
+    legacy_receipt = {
+        "schema_version": 1,
+        "id": REQUEST,
+        "sender": SENDER,
+        "requested_target": TARGET,
+        "target": TARGET,
+        "request_path": str(folder / "request.json"),
+        "receipt_path": str(folder / "receipt.json"),
+        "ack_path": str(folder / "ack.json"),
+        "submission": "accepted",
+        "paseo_status": "queued",
+    }
+    bell.write_atomic_json(folder / "request.json", legacy_request)
+    bell.write_atomic_json(folder / "receipt.json", legacy_receipt)
+
+    # Safe retry with default parameters replays the legacy receipt without calling Paseo
+    assert bell.send_request(root, daemon, SENDER, TARGET, "legacy prompt", REQUEST) == legacy_receipt
+    assert daemon.calls == []
+
+    # Retrying with changed prompt or non-default delivery metadata still fails closed
+    with pytest.raises(bell.DoorbellError, match="different content"):
+        bell.send_request(root, daemon, SENDER, TARGET, "different prompt", REQUEST)
+    with pytest.raises(bell.DoorbellError, match="different content"):
+        bell.send_request(root, daemon, SENDER, TARGET, "legacy prompt", REQUEST, delivery_class=1)
+    with pytest.raises(bell.DoorbellError, match="different content"):
+        bell.send_request(root, daemon, SENDER, TARGET, "legacy prompt", REQUEST, max_queue_wait_s=300)
+    with pytest.raises(bell.DoorbellError, match="different content"):
+        bell.send_request(root, daemon, SENDER, TARGET, "legacy prompt", REQUEST, origin_transport="cloud")
+
+
+def test_settings_template_registers_doorbell_inbox_hook_in_posttooluse_only():
+    tmpl_path = Path(__file__).resolve().parents[1] / "agents" / "claude" / "settings.json.tmpl"
+    data = json.loads(tmpl_path.read_text(encoding="utf-8").replace("{{ .home }}", "/home/example"))
+    post_cmds = [h["command"] for g in data["hooks"]["PostToolUse"] for h in g["hooks"]]
+    assert any("doorbell_inbox_hook.py" in cmd for cmd in post_cmds)
+    for event, groups in data["hooks"].items():
+        if event == "PostToolUse":
+            continue
+        cmds = [h["command"] for g in groups for h in g["hooks"]]
+        assert not any("doorbell_inbox_hook.py" in cmd for cmd in cmds), f"unexpected registration in {event}"
