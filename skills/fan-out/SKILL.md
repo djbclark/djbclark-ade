@@ -61,8 +61,8 @@ report: the hook appends `docs/dispatch-footer-readonly.md` instead and the call
 Prior art / docs checked: <what was searched, with which tool, and what was found, or "none">   (exempt: "exempt: mechanical", or "exempt: <reason>" when no search could change the answer)
 ```
 
-The lead fills it by searching before it writes the brief (shared `mcp__firecrawl__*` first, Context7 for library docs, `WebFetch`
-as the fallback; `~/CLAUDE.md` item 7) and the worker repeats it in its PR body. Every non-exempt report then has a **`Closing search:`**
+The lead fills it by searching before it writes the brief (built-in Google Search first where directly available such as Antigravity `search_web`, else shared `mcp__firecrawl__*`, Context7 for library docs, `WebFetch`
+as the fallback; `~/CLAUDE.md` item 7; 2026-12-10) and the worker repeats it in its PR body. Every non-exempt report then has a **`Closing search:`**
 field above its final `DONE` line: the search run last against what was built (current docs, changed APIs, new upstream fixes, prices and model ids). Exempt, stated in the line and the field: mechanical edits, and slices no search could change (read-only status probes, reviews of a given diff). The
 lead treats a non-exempt report without it as unfinished, and a reviewer flags a non-exempt PR without the line (`docs/code-review.md` rule 12).
 
