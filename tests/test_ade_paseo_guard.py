@@ -69,7 +69,8 @@ def sw(world, tmp_path):  # noqa: F811
     world.log = tmp_path / "fake.log"
     world.override_log = tmp_path / "state" / "overrides.jsonl"
     world.env = {**world.env, "PATH": f"{AGENT_BIN}:{world.bindir}:{os.environ['PATH']}", "FAKE_LOG": str(world.log),
-                 "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable}
+                 "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable,
+                 "ADE_NO_TEMP_STEER": "1"}
     for k in (guard.ALLOW_ENV, guard.ALLOW_REPLACED_ENV, guard.SENDER_ENV, "FAKE_LABELS", "FAKE_LS_FAIL",
               "ADE_REAL_PASEO", "BASH_ENV", "ENV"):  # a startup file may rewrite PATH
         world.env.pop(k, None)
