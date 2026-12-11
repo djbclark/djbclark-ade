@@ -550,8 +550,11 @@ def evaluate_handoff_route(
                 routed_effort, work_profile, role=role, require_judgment=require_judgment,
             )
             if (
-                (lead_floor or require_judgment) and target_thinking is not None
-                and target_thinking.lower() not in JUDGMENT_EFFORTS
+                (lead_floor or require_judgment)
+                and (
+                    (target_thinking is None and target_provider != "pi")
+                    or (target_thinking is not None and target_thinking.lower() not in JUDGMENT_EFFORTS)
+                )
             ):
                 evaluated.append({
                     "kind": kind,

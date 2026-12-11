@@ -1088,19 +1088,23 @@ Give `handoff` both the remaining `--work-profile` and a `--scope-profile` based
 an `external_waits` tail inside a `complex_code` research or architecture session. The router uses the more demanding
 profile. A structured top-level `ade.box=LEAD` or recognized lead role keeps judgment routing and high effort where the
 target exposes an effort setting. On older briefs, a research, architecture, implementation plan, or migration plan
-signal in both the checkpoint heading and the predecessor's live tab title also raises the floor. Title evidence cannot
+signal in both a checkpoint heading outside fenced examples and the predecessor's live tab title also raises the floor. Title evidence cannot
 assign a lead role or lower the floor. Scope validation binds the routing decision to the checkpoint's preserved bytes.
 
 The successor reviews the entire checkpoint and includes the declared `scope_profile` in its acknowledgement when the
 transaction records an `attested_scope_profile`. If the scope cannot be attested, preserve the predecessor and report the
-disagreement. When a later request expands the work, check the active handoff before starting the expanded work.
+disagreement. Protected routes require confirmed high effort at acceptance or a verified modeless Pi plan. An automatic
+replacement reroutes with the prior scope floor. A changed checkpoint requires a fresh `--scope-profile` if the prior
+attempt attested one. Replaying a pending attempt with a different work profile is refused.
+
+When a later request expands the work, check the active handoff before starting the expanded work.
 
 ```sh
 bin/ade-self-session check-scope --record /absolute/path/handoff-PREDECESSOR_UUID.json --work-profile complex_code
 ```
 
 `scope-ok` exits 0. `scope-upgrade-required` exits 1 and supplies `recommended_handoff_args` for routing the expanded
-scope. `scope-unverified` exits 1 when durable automatic-route evidence is missing. The check is read-only and uses live
+scope. `scope-unverified` exits 1 when automatic-route evidence or required effort readback is missing. The check is read-only and uses live
 successor model and effort readback. A successor already verified at judgment and high effort can accept work at that
 level without a second handoff.
 
