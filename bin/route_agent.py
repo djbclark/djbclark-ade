@@ -2889,6 +2889,8 @@ def _named_claude_block(svc: Service, info: dict[str, Any]) -> str | None:
             or age is None or age > STALE_SOFT or _pct(info.get("remaining")) is None
             or not isinstance(windows, dict) or not windows or any(_pct(value) is None for value in windows.values())):
         return f"{svc.name}: no fresh account-matched Claude subscription reading"
+    if acct.paseo_provider not in paseo_providers():
+        return f"{svc.name}: named profile is not available in the local Paseo provider catalog"
     return _named_claude_binding_block(acct)
 
 
@@ -2942,6 +2944,8 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
     active = active_claude_account() if profiles else None
     accounts, named_accounts = _partition_claude_accounts(accounts, active, profiles)
     providers = _providers_from_accounts(accounts, age)
+    for profile in profiles:
+        providers.pop(profile, None)  # Named quota can come only from canonical Claude account rows.
     providers.update(_profile_quota(named_accounts, profiles, age, available=False))
     canned = bool(os.environ.get("ROUTE_AGENT_AIUSE_JSON"))
     if canned or _aiuse_wanted():
@@ -2989,6 +2993,8 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                         for row in payload["available"]]
                     _, named = _partition_claude_accounts(rows, active, profiles)
                     fresh = _providers_from_available(rows, p_age, claude_account=active)
+                    for profile in profiles:
+                        fresh.pop(profile, None)
                     fresh.update(_profile_quota(named, profiles, p_age, available=True))
                     kept = sorted({f"{r_['provider']}/{r_['pool_family']}" if r_.get("pool_family") else r_["provider"]
                                    for r_ in payload["available"] if id(r_) in reusable})
@@ -3609,7 +3615,7 @@ def classify_frontier_consumer(
     is_frontier_kind = (kind or "").strip().lower() == "frontier"
     is_fmodel = is_frontier_model(effective_model)
 
-    if not effective_model and root_prov in _frontier_model_providers():
+    if not effective_model and (_is_named_claude_profile(stem) or root_prov in _frontier_model_providers()):
         return (
             "indeterminate",
             None,
@@ -4557,6 +4563,10 @@ def pool_fits(svc: Service, kind: str, info: dict[str, Any], *, min_headroom: fl
     windows = {k: v for k, v in (info.get("windows") or {}).items() if v is not None}
     if not _fits_rows(rows, floor, cap, left, windows):
         return False
+    if kind == "frontier" and _is_named_claude_profile(svc.acp_agent):
+        fable_left = _pct((info.get("sublimits") or {}).get("fable"))
+        if fable_left is None or estimate_from_history(_scalar_pcts(rows), floor, cap=cap) > fable_left:
+            return False
     if svc.shares_pool:
         parent = BY_NAME.get(svc.shares_pool)
         if parent is not None and parent.acp_agent == svc.acp_agent and parent.models.get(kind):

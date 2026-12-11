@@ -23,6 +23,7 @@ def account(monkeypatch):
     providers = {MIT: ade_claude_account.provider_entry(acct)}
     monkeypatch.setattr(ra, "active_claude_account", lambda: MAX_EMAIL)
     monkeypatch.setattr(ra, "_paseo_config_providers", lambda: providers)
+    monkeypatch.setattr(ra, "paseo_providers", lambda: {MIT})
     monkeypatch.setattr(ade_claude_account, "status_row", lambda _acct, **_kwargs: {"ready": True})
     return acct, providers
 
@@ -81,6 +82,7 @@ def test_snapshot_isolates_account_quota_and_excludes_pro_display_row(monkeypatc
 
     # The GUI report's exact label is useful for exclusion, but cannot fund a route.
     payload["available"][1]["pool_id"] = "anthropic:other"
+    payload["available"].append(aiuse_row(acct.email, 95, provider=MIT, pool_family=None))
     quota, _ = ra.load_snapshot()
     assert quota["claude"]["remaining"] == 63
     assert MIT not in quota
@@ -112,6 +114,11 @@ def test_explicit_mit_refuses_unproven_quota_without_fallback(quota, invalid_fie
     assert ra.route("code", quota=quota, account_pool=MIT) is None
 
 
+def test_named_profile_must_be_available_locally(monkeypatch, quota):
+    monkeypatch.setattr(ra, "paseo_providers", set)
+    assert ra.route("code", quota=quota, account_pool=MIT) is None
+
+
 def test_explicit_default_waives_low_bid_cap_and_preserves_seat_and_floor(quota):
     assert ra.route("judgment", quota=quota, role="keeper").service.name == "claude"
     assert ra.route("judgment", quota=quota, account_pool="claude").service.name == "claude"
@@ -128,6 +135,11 @@ def test_stock_mit_frontier_is_refused_on_cli(monkeypatch, quota, capsys):
     assert "frontier model is not configured and verified for this account" in result["reason"]
     assert not any(reason.startswith("claude:") for reason in result["skipped"])
     assert ra.classify_frontier_consumer("claude-mit/fable")[0] == "indeterminate"
+
+
+def test_missing_model_remains_indeterminate_with_no_provider_config(monkeypatch):
+    monkeypatch.setattr(ra, "_claude_account_profiles", set)
+    assert ra.classify_frontier_consumer(MIT, provider_meta={})[0] == "indeterminate"
 
 
 def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch, quota, account):
@@ -153,6 +165,11 @@ def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch
     for model in ("fable", "claude-fable-5-2"):
         assert ra.classify_frontier_consumer(f"{MIT}/{model}", provider_meta=providers) == ("frontier", MIT, None)
     assert ra.classify_frontier_consumer(f"{MIT}/claude-mythos-5-2", provider_meta=providers)[0] == "indeterminate"
+
+    quota[MIT].update(sublimits={"fable": 20})
+    monkeypatch.setattr(ra, "kind_rows", lambda *_: [{"measured_usage_pct": 35}])
+    assert not ra.pool_fits(svc, "frontier", quota[MIT])
+    assert ra.route("frontier", quota=quota, account_pool=MIT) is None
 
     # A once-valid reservation cannot admit after the provider has been rebound.
     providers[MIT]["env"] = {"CLAUDE_CONFIG_DIR": str(Path(acct.config_dir).parent / "rebound")}
