@@ -234,6 +234,23 @@ def test_named_plan_refuses_a_remote_pin(monkeypatch, quota, capsys):
     assert "account readiness is verified locally; cannot use --host other-test-host" in slice_["why"]
 
 
+def test_remote_plan_can_choose_a_pool_other_than_mit(monkeypatch, quota, capsys):
+    import ade_fleet_router
+
+    mit = replace(ra.BY_NAME[MIT], good_at={"code": 1})
+    monkeypatch.setattr(ra, "SERVICES", [ra.BY_NAME["claude"], mit])
+    monkeypatch.setattr(ra, "BY_NAME", {**ra.BY_NAME, MIT: mit})
+    assert ra.route("code", quota=quota).service.name == MIT
+    monkeypatch.setattr(ra, "load_snapshot", lambda: (quota, 60))
+    monkeypatch.setattr(ra, "_ledger_for_plan",
+                        lambda *_, **_kw: (quota, 60, ra._ledger.View([]), [], None, 100))
+    monkeypatch.setattr(ade_fleet_router, "load_fleet_snapshot", lambda: None)
+    assert ra.main(["plan", "--kinds", "code", "--host", "other-test-host", "--json"]) == 0
+    [slice_] = json.loads(capsys.readouterr().out)["slices"]
+    assert slice_["service"] == "claude"
+    assert MIT not in slice_["dispatch"]
+
+
 def test_named_reserve_requires_local_origin_and_target(monkeypatch, quota, frontier_service, capsys):
     quota[MIT].update(sublimits={"fable": 59}, sublimit_ages={"fable": 25})
     monkeypatch.setattr(ra, "load_snapshot", lambda: (quota, 60))

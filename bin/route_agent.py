@@ -6402,6 +6402,19 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             parser.error(str(e))
         skip |= operator_disabled() | expanded_pool_skip
+        _fr = None
+        snap = None
+        try:
+            import ade_fleet_router as _fr_mod  # noqa: PLC0415
+            _fr = _fr_mod
+            snap = _fr.load_fleet_snapshot()
+        except ImportError:
+            _fr = None
+        req_host = "local" if args.local_only else args.host or "auto"
+        local_host = _fr.local_host_name() if _fr is not None else None
+        remote_pin = req_host not in ("auto", "local", local_host)
+        if remote_pin:
+            skip |= {svc.name for svc in _known_services(quota) if _is_named_claude_profile(svc.acp_agent)}
         holder = (args.holder or os.environ.get("PASEO_AGENT_ID") or "").strip() or None
         quota, age, ledger, unreserved, census_err, plan_now = _ledger_for_plan(
             quota, age, loaded_at, need_census="frontier" in kinds,
@@ -6413,6 +6426,8 @@ def main(argv: list[str] | None = None) -> int:
                     reservations=ledger.rows, reservation_error=ledger.error, holder=holder, refusals=refusals,
                     unreserved_consumers=unreserved, census_error=census_err,
                     stale_watermarks=ledger.stale_watermarks, now=plan_now)
+        if remote_pin and _is_named_claude_profile(args.account_pool or ""):
+            refusals = [f"{args.account_pool}: account readiness is verified locally; cannot use --host {req_host}"] * len(rows)
         if ledger.error and "frontier" not in kinds:
             print(f"WARNING: frontier reservation ledger unreadable ({ledger.error}); this plan ignores reservations", file=sys.stderr)
         if args.brief and len(args.brief) != len(kinds):
@@ -6420,21 +6435,6 @@ def main(argv: list[str] | None = None) -> int:
         apply_placement(rows, args, parser, kinds)
         # Phase 1B-2: joint (service x host) fleet placement from local cached beacons (< 50 ms, zero SSH).
         fleet_placements: list[Any] = [None] * len(rows)
-        _fr = None
-        snap = None
-        try:
-            import ade_fleet_router as _fr_mod  # noqa: PLC0415
-            _fr = _fr_mod
-            snap = _fr.load_fleet_snapshot()
-        except ImportError:
-            _fr = None
-        req_host = "local" if args.local_only else args.host or "auto"
-        local_host = _fr.local_host_name() if _fr is not None else None
-        if req_host not in ("auto", "local", local_host):
-            for i, (kind, choice) in enumerate(rows):
-                if choice is not None and _is_named_claude_profile(choice.service.acp_agent):
-                    rows[i] = (kind, None)
-                    refusals[i] = f"{choice.service.name}: account readiness is verified locally; cannot use --host {req_host}"
         if _fr is not None and snap is not None:
             req_os = getattr(args, "target_os", None)
             req_caps = list(getattr(args, "require_cap", None) or [])
