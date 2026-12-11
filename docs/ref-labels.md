@@ -162,7 +162,8 @@ Always format local file references in operator-facing replies as explicit
 absolute markdown links (`[label](file:///abs/path)` or
 `[label](file:///abs/path#L10-L20)`), and avoid bare or relative filenames
 inside `ask_question` prompts (put clickable links in the single-line prose
-before the question card, per `skills/steps/SKILL.md` rule 2.5).
+before the question card, per `skills/steps/SKILL.md` rule 2.5, or in an earlier
+message under `skills/steps/SKILL.md` rule 3a.2 for Antigravity Plan Mode).
 
 Why: Paseo's `assistant-file-links` resolves bare or relative filename tokens
 against the agent's `cwd`. For `cwd: ~` leads (and any lead working in a
@@ -202,8 +203,21 @@ their prefix from the lead's prefix or a per-slice override):
 ## Scope
 
 This page covers ADE-managed agents. The operator's global instruction files
-(`~/.claude/CLAUDE.md` item 8, `cursor/home-agents.mdc`) are edited only by
-Claude Opus 5.5+, the newest Codex Astra (gpt-6-astra) or Gemini Neon (operator
-2026-11-22 originally named "gemini neon and argon ... with neon taking precidnce"; Argon retired 2026-11-30 and was removed from routing); the 2026-11-17 migration to this
-convention was applied by a Codex Astra agent, and `AGENTS.md` standing order 5
-is migrated in PR #778 (merge after this PR).
+(`~/.claude/CLAUDE.md`, `~/CLAUDE.md`, `home-agents.md`, and
+`cursor/home-agents.mdc`) use Claude Opus 5.5+, the newest Codex Astra, or
+Gemini Neon (else Carbon); if unavailable, use `paseo run` per the home
+instructions, then any capable editor if those routes are unavailable. Do not
+use another Anthropic route. The 2026-11-17 migration to this convention was
+applied by a Codex Astra agent, and `AGENTS.md` standing order 5 is migrated in
+PR #778.
+
+## Part C — copy-ready agent handoffs
+
+When a peer-agent message is pasted into a session, decide whether the source
+agent needs a reply. If it does, provide the exact, clean reply in a Markdown
+fenced code block so the operator can copy it. The first line inside the block
+identifies the sender's host, interface, repo, and agent name, then `->` or `→`,
+then the receiving interface and agent name when known; use `?` for unknown
+fields. Example: `workstation paseo djbclark-ade antigravity → cloud chatgpt reviewer`.
+Use the approved clipboard helper only when appropriate under home instruction
+rule 15. A direct Paseo send remains the route when the peer has an agent ID.

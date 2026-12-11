@@ -69,7 +69,8 @@ def sw(world, tmp_path):  # noqa: F811
     world.log = tmp_path / "fake.log"
     world.override_log = tmp_path / "state" / "overrides.jsonl"
     world.env = {**world.env, "PATH": f"{AGENT_BIN}:{world.bindir}:{os.environ['PATH']}", "FAKE_LOG": str(world.log),
-                 "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable}
+                 "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable,
+                 "ADE_NO_TEMP_STEER": "1"}
     for k in (guard.ALLOW_ENV, guard.ALLOW_REPLACED_ENV, guard.SENDER_ENV, "FAKE_LABELS", "FAKE_LS_FAIL",
               "ADE_REAL_PASEO", "BASH_ENV", "ENV"):  # a startup file may rewrite PATH
         world.env.pop(k, None)
@@ -412,8 +413,8 @@ def test_a_missing_python_fails_open(sw):
     assert p.returncode == 0 and sw.sends() == [["send", A, "hi"]] and "unguarded" in p.stderr
 
 
-def test_an_error_inside_the_guard_fails_open(sw, tmp_path):
-    """A copy of the checkout whose decision module raises: the send still reaches the real paseo, with a note."""
+def test_an_error_inside_the_guard_fails_closed(sw, tmp_path):
+    """Phase 2D (§XII.E.3): a guard exception on `send` fails closed (exit 4, nothing sent) instead of running unguarded."""
     copy = tmp_path / "checkout"
     for rel in ("libexec/agent-bin/paseo", "bin/ade-paseo-guard", "claude/hooks/archived_send_gate.py"):
         (copy / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -422,8 +423,8 @@ def test_an_error_inside_the_guard_fails_open(sw, tmp_path):
                                                     "REFUSE = REDIRECT = 'x'\n")
     sw.live(**{A: True})
     p = sw.run("send", A, "hi", shim=copy / "libexec/agent-bin/paseo", env={"PATH": f"{copy}/libexec/agent-bin:{sw.bindir}:/usr/bin:/bin"})
-    assert p.returncode == 0 and sw.sends() == [["send", A, "hi"]]
-    assert "RuntimeError: boom; running paseo unguarded" in p.stderr and "Traceback" not in p.stderr
+    assert p.returncode == 4 and sw.sends() == []
+    assert "RuntimeError: boom; failing closed" in p.stderr and "Traceback" not in p.stderr
 
 
 def test_the_probe_never_re_enters_the_shim(sw, tmp_path):

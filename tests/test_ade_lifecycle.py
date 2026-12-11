@@ -32,11 +32,44 @@ def _planner_from_map(mapping):
                     "stale": candidate.get("stale", False),
                     "slices": [candidate],
                 }
-        return {"stale": False, "slices": [{"service": None, "why": "no eligible pool"}]}
+        return {"stale": False, "slices": [{
+            "service": None, "agent": None, "model": None, "dispatch": None, "why": "no eligible pool",
+        }]}
     return _plan
 
 
 # ------------------------------------------------------------------ 1. Core lifecycle scenarios
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason", "detail"),
+    [
+        ({"stale": False, "slices": [
+            {"dispatch": None, "service": None, "agent": None, "model": None, "why": "pool unavailable"},
+        ]},
+         "no-eligible-successor-route", "pool unavailable"),
+        ({"stale": True, "slices": []}, "quota-snapshot-stale", None),
+        ({"stale": "true", "slices": []}, "router-invalid-plan", None),
+        ({"stale": False, "slices": [{}]}, "router-invalid-plan", None),
+        ({"stale": False, "slices": [{"dispatch": None, "service": None}]}, "router-invalid-plan", None),
+        (None, "router-invalid-plan", None),
+    ],
+)
+def test_coordination_route_refusals(payload, reason, detail):
+    result = alc.evaluate_handoff_route(
+        "coordination",
+        cwd=REPO,
+        lead_id="716ecf0f-8dc1-41a4-aa1b-51c013a58a77",
+        role="LEAD djbclark-ade",
+        runner=lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload) if payload is not None else "not JSON",
+        ),
+        quota_snapshot={"claude": {"remaining": 82.0}},
+    )
+    assert result["eligible"] is False
+    assert result["selected"] is None
+    assert result["reason"] == reason
+    assert result["candidates_evaluated"][0].get("detail") == detail
 
 
 def test_81pct_external_waits_astra_lead_auto_hands_off_to_cheaper_qualified_lead():
@@ -1444,7 +1477,11 @@ def test_lead_handoff_routing_never_steps_down_to_bulk_or_low_effort(tmp_path):
     assert ev_worker["selected"]["thinking"] == "low"
 
 
-def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("reason", "diagnostic"), [
+    ("quota-snapshot-stale", "quota-snapshot-stale"),
+    ("no-eligible-successor-route", "no-eligible-successor-route: code quota below floor"),
+])
+def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_path, monkeypatch, reason, diagnostic):
     """handoff() must inherit ade.role=lead from chain_identity before calling evaluate_handoff_route."""
     origin = "fbd0d8b0-407c-4c93-9387-2e01e7c0cc50"
     pred = "00ea5352-4801-4c64-8e47-8260048a8ade"
@@ -1473,7 +1510,8 @@ def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_
     def fake_eval(work_profile, **kwargs):
         captured["work_profile"] = work_profile
         captured["role"] = kwargs.get("role")
-        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": "stop-for-test"}
+        return {"work_profile": work_profile, "eligible": False, "selected": None, "reason": reason,
+                "candidates_evaluated": [{"reject_reason": "no-eligible-pool", "detail": "code quota below floor"}]}
 
     monkeypatch.setattr(alc, "evaluate_handoff_route", fake_eval)
 
@@ -1496,13 +1534,14 @@ def test_handoff_inherits_lead_role_from_chain_record_for_lifecycle_routing(tmp_
         state_dir, paseo_home, runner=runner,
         env={"PASEO_AGENT_ID": pred, "PASEO_WORKSPACE_ID": "wks_0123456789abcdef", "PASEO_HOME": str(paseo_home)},
     )
-    with pytest.raises(ass.SessionError, match="stop-for-test"):
+    with pytest.raises(ass.SessionError) as exc:
         svc.handoff(
             checkpoint=chk,
             quiesced=True,
             work_profile="external_waits",
             allow_public_checkpoint=True,
         )
+    assert str(exc.value) == f"handoff lifecycle routing refused profile 'external_waits' ({diagnostic}); no successor launched"
     assert captured == {"work_profile": "external_waits", "role": "lead"}
 
 

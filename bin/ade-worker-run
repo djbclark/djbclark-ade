@@ -2334,6 +2334,18 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
                     release_frontier_claim(frontier_plan, frontier_claim_token)
                 raise
             sys.stderr.write(f"ade-worker-run: report {report_info['report']} (done marker {report_info['done']})\n")
+        local_lease = None
+        if not opts.on_behalf_of_lead:
+            try:
+                import ade_fleet_config as _fc  # noqa: PLC0415
+                import ade_fleet_state as _fs  # noqa: PLC0415
+
+                _lhost = _fc.load_fleet_config().detect_local_host()
+                if _lhost:
+                    local_lease = _fs.ActiveLaunchLease(host=_lhost, caller_host=_lhost, slice_name=name)
+                    local_lease.start()
+            except Exception:  # noqa: BLE001 - anti-herd leases are best-effort
+                local_lease = None
         try:
             launch_env_override: dict[str, str] | None = None
             if venice_approved:
@@ -2345,11 +2357,15 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             else:
                 rc, out, err = paseo(final_argv, timeout=300)
         except PreExecRefused:
+            if local_lease is not None:
+                local_lease.release_pre_spawn()
             drop_stub()  # paseo never started (FileNotFoundError / E2BIG / OSError), so no worker holds the stub
             if frontier_plan is not None:
                 release_frontier_claim(frontier_plan, frontier_claim_token)
             raise
         except Refused as exc:
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             # Post-exec Refused (e.g. `paseo run` subprocess timeout): keep pending launch_claim and print recovery options.
             if frontier_plan is not None:
                 hint = _frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)
@@ -2358,6 +2374,8 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if err:
             sys.stderr.write(err)
         if rc != 0:
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             if win is None and "AGENT_CREATE_FAILED" in out + err:
                 cleanup_failed_workspace(err, before)
             # Do NOT drop_stub() or unclaim_launch() on a nonzero paseo run exit: a CLI failure, timeout,
@@ -2373,17 +2391,24 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             result = json.loads(out)
             agent_id = result["agentId"]
         except (ValueError, KeyError, TypeError) as cause:  # rc 0: an agent may exist, so stub and pending launch claim stay
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             recover_note = (
                 f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
                 if frontier_plan is not None else ""
             )
             raise Refused(f"paseo run printed no agentId; check `paseo ls -g --json` for the new agent{recover_note}") from cause
         if not isinstance(agent_id, str) or not LEAD_RE.fullmatch(agent_id):
+            if local_lease is not None:
+                local_lease.stop_uncertain()
             recover_note = (
                 f" ({_frontier_recover_hint(frontier_plan.reservation_id, frontier_holder)})"
                 if frontier_plan is not None else ""
             )
             raise Refused(f"paseo run printed an unusable agentId (expected a UUID){recover_note}")
+        spawned_at_ms = int(time.time() * 1000)
+        if local_lease is not None:
+            local_lease.mark_spawned(agent_id, spawned_at_ms=spawned_at_ms)
         reservation_out: dict[str, object] = {}
         if frontier_plan is not None and frontier_claim_token is not None:
             reservation_out = attach_frontier_reservation(
@@ -2439,9 +2464,13 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
         if report_info and not main_place and not claim_out.get("claimStopped"):  # no receipt for a stopped worker or an interactive (--placement lead) child
             write_launch_receipt(report_info, reserved, agent_id, lead, name, eff_cwd, wks)
     finally:
+        if "local_lease" in locals() and local_lease is not None:
+            local_lease.stop_uncertain()
         if lock is not None:
             lock.close()
     out = {"agentId": agent_id, "workspaceId": wks, "windowName": wname, "tabName": tab, **claim_out, **reservation_out}
+    if opts.on_behalf_of_lead:
+        out["spawnedAtMs"] = spawned_at_ms
     if lead_role and coord_mod is not None and coord_msg_id:
         try:
             assign_res = coord_mod.assign_worker(

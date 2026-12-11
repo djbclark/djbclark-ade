@@ -61,8 +61,8 @@ report: the hook appends `docs/dispatch-footer-readonly.md` instead and the call
 Prior art / docs checked: <what was searched, with which tool, and what was found, or "none">   (exempt: "exempt: mechanical", or "exempt: <reason>" when no search could change the answer)
 ```
 
-The lead fills it by searching before it writes the brief (shared `mcp__firecrawl__*` first, Context7 for library docs, `WebFetch`
-as the fallback; `~/CLAUDE.md` item 7) and the worker repeats it in its PR body. Every non-exempt report then has a **`Closing search:`**
+The lead fills it by searching before it writes the brief (built-in Google Search first where directly available such as Antigravity `search_web`, else shared `mcp__firecrawl__*`, Context7 for library docs, `WebFetch`
+as the fallback; `~/CLAUDE.md` item 7; 2026-12-10) and the worker repeats it in its PR body. Every non-exempt report then has a **`Closing search:`**
 field above its final `DONE` line: the search run last against what was built (current docs, changed APIs, new upstream fixes, prices and model ids). Exempt, stated in the line and the field: mechanical edits, and slices no search could change (read-only status probes, reviews of a given diff). The
 lead treats a non-exempt report without it as unfinished, and a reviewer flags a non-exempt PR without the line (`docs/code-review.md` rule 12).
 
@@ -121,6 +121,7 @@ such a worker has no parent link to the lead, so `bin/ade-auto-permit` can only 
 that the watcher skipped as `outside-scope`).
 
 **Placement: at most three windows ("boxes") per lead and repo, LEAD, WORKER and OTHER; tabs go in the fitting box (operator ruling, 2026-11-14, to the tendcf lead ae1f6d65, verbatim: "Close any unneeded tabs and any unneeded workspaces you or your predecessors have made. In the future, have at most LEAD, WORKER, and OTHER workspaces and put tabs in the appropriate box. The tabs can mention the worktree they are in."; supersedes the 2026-11-13 one-WORKERS-window-per-lead, MAIN, USER names; naming and limits in `docs/workspace-layout.md`).** Window names are `<KIND> <repo> (<work>)`, KIND `LEAD` (the lead's own, was MAIN), `WORKER` (every worker and reviewer you start yourself, was WORKERS) or `OTHER` (probes, side tasks, operator-started agents you were connected to, was USER); the lead id is not in a window name.
+The generated window and tab phrases and any title an agent chooses itself must follow the shared title policy in `docs/workspace-layout.md`: distinctive subject first, common filler words last or omitted, and clear short forms when they improve the visible prefix.
 The env-stripped launch has no caller workspace, so each `--new-workspace` launch makes its own window, and archiving an agent keeps its window. `bin/ade-worker-run` does the whole recipe, so use it for every worker:
 
 ```bash

@@ -464,6 +464,36 @@ def host_supports_provider(
     return True, "ok"
 
 
+def _resolve_caller_rpc_ready(explicit: bool | None) -> bool:
+    """True iff caller has a live, trusted, accepting `coord.sock` for Phase 2C Core NATS RPC."""
+    if explicit is not None:
+        return bool(explicit)
+    import socket  # noqa: PLC0415
+    import stat  # noqa: PLC0415
+
+    try:
+        import ade_fleet_state as _fs  # noqa: PLC0415
+
+        sock_path = _fs.resolve_coord_sock()
+        if sock_path is None:
+            return False
+        pst = os.lstat(sock_path.parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+            return False
+        sst = os.lstat(sock_path)
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+            return False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(0.2)
+            sock.connect(str(sock_path))
+            return True
+        finally:
+            sock.close()
+    except Exception:  # noqa: BLE001 - fail closed when daemon is stopped or socket is stale
+        return False
+
+
 def filter_candidate_hosts(
     snapshot: dict[str, Any],
     *,
@@ -475,6 +505,7 @@ def filter_candidate_hosts(
     repo_private: bool | None = True,
     online_server_ids: set[str] | None = None,
     extra_reserved_by_host: dict[str, int] | None = None,
+    caller_rpc_ready: bool | None = None,
     now_ts: float | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], dict[str, list[str]]]:
     """Return `(eligible_list, rejected_reasons)` where each eligible item is `(host_cfg, beacon, tier)`."""
@@ -518,12 +549,22 @@ def filter_candidate_hosts(
             elif srv_id not in online_server_ids:
                 reasons.append("peer_offline")
 
-        # Phase 1B launch transport gate: Linux-origin (vps-hub) stays local until Phase 2 Core NATS RPC.
+        # Phase 1B / 2C launch transport gate: Linux-origin (vps-hub) stays local unless the target beacon
+        # advertises `rpc_exec_ready: true` AND caller has live Core NATS RPC (`coord.sock`).
+        beacon_for_transport = beacons.get(name) if isinstance(beacons.get(name), dict) else {}
         if not is_local:
             if c_os != "macos":
-                reasons.append("no_phase1_transport_from_linux")
+                if not (
+                    beacon_for_transport.get("rpc_exec_ready") is True
+                    and _resolve_caller_rpc_ready(caller_rpc_ready)
+                ):
+                    reasons.append("no_phase1_transport_from_linux")
             elif not (hcfg.get("ssh_alias") or hcfg.get("ssh_target")):
-                reasons.append("missing_ssh_alias")
+                if not (
+                    beacon_for_transport.get("rpc_exec_ready") is True
+                    and _resolve_caller_rpc_ready(caller_rpc_ready)
+                ):
+                    reasons.append("missing_ssh_alias")
 
         host_os = str(hcfg.get("os") or "").lower()
         if required_os != "any" and host_os != required_os.lower():
@@ -649,6 +690,7 @@ def select_host_for_slice(
     online_server_ids: set[str] | None = None,
     extra_reserved_by_host: dict[str, int] | None = None,
     repo_name: str | None = None,
+    caller_rpc_ready: bool | None = None,
     now_ts: float | None = None,
 ) -> HostPlacement:
     """Jointly pick `(service, host)` honoring frontier pool primacy and `max_host_rank_tradeoff`."""
@@ -692,6 +734,7 @@ def select_host_for_slice(
         repo_private=repo_private,
         online_server_ids=online_server_ids,
         extra_reserved_by_host=extra_reserved_by_host,
+        caller_rpc_ready=caller_rpc_ready,
         now_ts=now_ts,
     )
 

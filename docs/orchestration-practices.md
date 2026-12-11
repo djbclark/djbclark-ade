@@ -133,7 +133,8 @@ the task, and the ambiguity is copied into every slice.² ³ Every brief has:
    in the launching agent's window when practical (keeping Paseo parent metadata; proposed separate-workspace label
    `INTERACTIVE <repo> (<task>)`), include the exact Paseo
    designation `{<7-char-prefix> (<full-agent-UUID>) <project>/<window>/<tab>}` plus workspace ID for the actual
-   tab/window the human needs, and state where the interaction occurs (e.g., phone overlay vs Paseo tab). A GUI rename makes a name
+   tab/window the human needs, and state where the interaction occurs (e.g., phone overlay vs Paseo tab). Agent-chosen and
+   generated titles both follow the shared title policy in [docs/workspace-layout.md](workspace-layout.md). A GUI rename makes a name
    alone unreliable, a bare short ID is ambiguous, and including the 7-char prefix matches Paseo's tab tooltip directly
    (see [docs/ref-labels.md](ref-labels.md) and `AGENTS.md` Standing Order 5).
 9. **The delivery footer** ([docs/dispatch-footer.md](dispatch-footer.md)): where the report goes, the `.done`
@@ -213,7 +214,9 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    fan-out; builds and tests only through `bg` or CI, never `BG_LOAD_WAIT=0`; **one local test run at a time**; no new
    local pytest or dispatch while `load-watch admit` says hot (load per core above its 5.0 base, 50 on the 10-core Mac, since 2026-11-21; `uptime`).
 6. **Use the queue for routine notices.** Queue one message per logical request and track its receipt.
-   A long-running recipient may read it only after the current turn ends. When an ACK deadline expires,
+   Class 3 acks/telemetry wait until idle, while aged Class 1 (`120 s`) and batched Class 2 (`240–300 s`)
+   requests promote to cooperative tool-boundary soft steer (or ADE's `PostToolUse` doorbell on non-steerable
+   providers, never `session.interrupt()`) per [the messaging policy](messaging-architecture.md) (`2026-12-10`, pending daemon/hook implementation; until live, queued sends stay queued). When an ACK deadline expires,
    reconcile the receipt and inspect the recipient before considering the one idle-only reminder in section 5a.
    A timeout leaves the submission outcome unknown.
 
@@ -314,7 +317,9 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
    `completed` confirms transport delivery. For peer work, the named acknowledgment proves that the
    recipient read the message. At the ACK deadline, reconcile the original receipt and inspect the peer.
    Send at most one short, idle-only queued reminder referring to the original message ID, after verifying
-   the recipient is unarchived and has no pending card. Leave the original queued while it is running.
+   the recipient is unarchived and has no pending card. Leave Class 3 messages queued while it runs; apply
+   the 4-class `max_queue_wait` tool-boundary soft-steer / `PostToolUse` doorbell promotion rules (`120 s`
+   blocking, `240–300 s` batched async) in [the messaging policy](messaging-architecture.md) (`2026-12-10`, pending daemon/hook implementation).
    Hold for pending cards or unreadable state. Route a 30-minute operator-facing SLA breach to the standing
    watcher with a `WAITING: peer-ack …` line and its bound. The watcher evaluates paging the operator.
 3. Ask for a named acknowledgment on first contact and whenever delivery matters. Use
@@ -452,6 +457,11 @@ any other provider id (ACP-backed such as copilot, cursor, hermes, cline, grok; 
     `paseo ls -g --json`, `bin/agent-id`, or the incoming message metadata — compare it against the ID you passed, and
     retry with the verified UUID if they differ. Report the peer as unavailable only after confirming the exact full UUID
     still fails lookup (see also [docs/agent-identity.md](agent-identity.md)).
+12. **Pasted agent messages need a copy-ready reply when a reply is needed.** When an agent message arrives pasted by the
+    operator from a peer with no direct route, decide whether the source agent needs an answer. If so, put the clean reply
+    in a Markdown fenced code block for copy/paste. Its first line names the sender's host, interface, repo, and agent, then
+    `->` or `→`, then the receiving interface and agent when known. Use `?` for unknown fields. Copy it with the approved
+    `clip` route only when appropriate under the home instruction rule 15. See [docs/ref-labels.md](ref-labels.md#part-c--copy-ready-agent-handoffs).
 
 The session-finder relay shim (`relay.py`) was deleted 2026-11-14: send with `paseo send`.
 
