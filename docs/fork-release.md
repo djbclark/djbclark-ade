@@ -164,6 +164,35 @@ matched native release; callback data alone is not consent.
 
 ## Verification and limits
 
+### macOS notarization access preflight
+
+`bin/ade-notary-preflight.mjs` checks read access to Apple's notarization history
+with a team App Store Connect key. It expects exactly these inputs from a managed
+`fork-macos-notary` credential scope.
+
+| Input | Format |
+| --- | --- |
+| `MACOS_FORK_ASC_KEY_ID` | Team key identifier |
+| `MACOS_FORK_ASC_ISSUER_ID` | App Store Connect team issuer UUID |
+| `MACOS_FORK_ASC_PRIVATE_KEY_P8` | Raw multiline PKCS#8 PEM |
+
+Once the scope is provisioned, run the reviewed module under `sudo-secretspec
+run --scope fork-macos-notary --reason …` using trusted absolute executable paths
+and an allowlisted parent environment. Drop credential overrides, preload and
+debug options, and proxy and TLS overrides before invoking Node. The validator
+accepts no arguments. It reads the three values in process, signs a two-minute
+ES256 token scoped to `GET /notary/v2/submissions`, and issues one TLS-validated
+request to the fixed Apple origin with a 10-second deadline. It discards the
+response body and emits just a fixed outcome and any HTTP status.
+
+An exit 0 with `history-accessible` records HTTP 200 read access. Release
+qualification also needs separately verified issuer enrollment for the expected
+Developer ID team, the PKCS#12 signing identity, and a successful submission,
+staple and final ZIP verification on the exact candidate. HTTP 404 leaves history
+qualification unresolved. A refusal goes back to review before any scope change.
+[Apple token scope](https://developer.apple.com/documentation/appstoreconnectapi/generating-tokens-for-api-requests) ·
+[Apple history endpoint](https://developer.apple.com/documentation/notaryapi/get-previous-submissions)
+
 `fork-journal.yml` runs Linux-only mocked unit tests with JUnit evidence and no
 scheduled/live mutation. Coverage includes baseline rotation, failed third target,
 interrupted rollback direction, exact CAS races, reservation/write crashes, typed
