@@ -6351,6 +6351,97 @@ def test_automatic_handoff_rejects_lower_explicit_effort_and_checkpoint_drift(sc
     assert kinds == ['bulk'] and native.created == 0
 
 
+@pytest.mark.parametrize(('body', 'kind'), [
+    ('# Self-handoff\n\n## Implementation Plan and Research\n', 'judgment'),
+    ('# Self-handoff\n\nImplementation Plan and Research\n-------\n', 'judgment'),
+    ('# Self-handoff\n\n````markdown\n```\n## Implementation Plan and Research\n````\n', 'bulk'),
+    ('# Self-handoff\n\n~~~markdown\n## Implementation Plan and Research\n~~~\n', 'bulk'),
+])
+def test_handoff_scope_checks_body_headings_outside_fences(scope_handoff, body, kind):
+    service, native, checkpoint, kinds = scope_handoff
+    native.rows[PRED]['Name'] = 'Research InfraFix IaC repair'
+    checkpoint.write_text('---\nrepo: tendcf\n---\n\n' + body, encoding='utf-8')
+    service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    assert kinds == [kind]
+
+
+@pytest.mark.parametrize('replacement_state', ['creation-refused', 'successor-archived'])
+def test_automatic_replacement_inherits_scope_and_reruns_the_router(scope_handoff, replacement_state):
+    service, native, checkpoint, kinds = scope_handoff
+    if replacement_state == 'creation-refused':
+        native.run_result = (1, '', envelope('INVALID_MODEL', 'catalog changed'))
+    first = service.handoff(checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code')
+    path = Path(first['record'])
+    if replacement_state == 'successor-archived':
+        native.rows[SUCC].update(Archived=True, Status='closed')
+        assert service.reconcile(path)['status'] == 'successor-archived'
+    else:
+        assert first['status'] == 'creation-refused'
+    native.run_result = None
+    replacement = service.handoff(checkpoint, quiesced=True)
+    assert replacement['token'] != first['token'] and kinds == ['judgment', 'judgment']
+    routing = replacement['lifecycle_routing']
+    assert (routing['work_profile'], routing['scope_profile'], routing['attested_scope_profile']) == (
+        'external_waits', 'complex_code', 'complex_code',
+    )
+    assert routing['judgment_floor'] is True and replacement['thinking'] == 'high'
+
+
+def test_automatic_replacement_revalidates_changed_checkpoint_without_weakening_scope(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    native.rows[PRED]['Name'] = 'Research InfraFix IaC repair'
+    checkpoint.write_text('# Research implementation plan\n', encoding='utf-8')
+    native.run_result = (1, '', envelope('INVALID_MODEL', 'catalog changed'))
+    first = service.handoff(checkpoint, quiesced=True, work_profile='external_waits', scope_profile='complex_code')
+    assert first['lifecycle_routing']['protected_brief'] is True
+
+    checkpoint.write_text('# Watch CI\n', encoding='utf-8')
+    native.run_result = None
+    with pytest.raises(ss.SessionError, match='changed checkpoint requires a fresh --scope-profile'):
+        service.handoff(checkpoint, quiesced=True)
+    assert kinds == ['judgment'] and native.created == 0
+
+    replacement = service.handoff(checkpoint, quiesced=True, scope_profile='external_waits')
+    routing = replacement['lifecycle_routing']
+    assert routing['protected_brief'] is False and routing['judgment_floor'] is True
+    assert routing['scope_profile'] == 'complex_code'
+    assert routing['attested_scope_profile'] == 'external_waits'
+    assert replacement['checkpoint_sha256'] != first['checkpoint_sha256']
+    assert kinds == ['judgment', 'judgment']
+
+
+def test_pending_automatic_handoff_refuses_changed_work_profile(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    first = service.handoff(checkpoint, quiesced=True, work_profile='external_waits')
+    with pytest.raises(ss.SessionError, match='different work profile; no create replayed'):
+        service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    assert service.handoff(checkpoint, quiesced=True, work_profile='external_waits') == first
+    assert kinds == ['bulk'] and native.created == 1
+
+
+def test_effort_capable_judgment_requires_actual_readback(scope_handoff):
+    service, native, checkpoint, _ = scope_handoff
+    record = service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    path = Path(record['record'])
+    native.rows[SUCC].pop('Thinking')
+    with pytest.raises(ss.SessionError, match='judgment effort is unverified; preserve predecessor'):
+        accept(service, record, path)
+    assert service.status(path)['status'] == 'awaiting-ack' and native.archived == 0
+
+    # Older automatic records could request no effort and mistake missing
+    # Codex readback for capability evidence. Only a proven Pi plan is modeless.
+    record['thinking'] = None
+    service.save(path, record)
+    assert service.check_scope(path, 'complex_code')['status'] == 'scope-unverified'
+    pi_record = {
+        'thinking': None,
+        'mode_plan': {'mechanism': 'modeless-pi', 'evidence': 'source-modeless', 'mode_id': None},
+    }
+    assert ss.verified_modeless_pi(pi_record, {'Provider': 'pi', 'AvailableModes': []}) is True
+    assert ss.verified_modeless_pi(pi_record, {'Provider': 'codex', 'AvailableModes': []}) is False
+    assert ss.verified_modeless_pi({'thinking': None}, {'Provider': 'pi', 'AvailableModes': []}) is False
+
+
 def test_accept_still_rejects_model_or_thinking_mismatch(setup):
     service, native, record, path = _codex_handoff_setup(setup)
     native.rows[SUCC]['Model'] = 'gpt-6-sol'

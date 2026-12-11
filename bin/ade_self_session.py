@@ -720,18 +720,41 @@ def usable_title(value):
 
 def protected_handoff_brief(checkpoint: str, title: str | None) -> bool:
     """A research/planning heading corroborates the live title, as a one-way routing floor."""
+    from ade_handoff_verify import _classify_body_lines
+
+    protected = re.compile(r'\b(?:research|architecture|(?:implementation|migration) plan)\b', re.IGNORECASE)
+    if not protected.search(title or ''):
+        return False
     lines = checkpoint.splitlines()
     if lines and lines[0].strip() == '---':
         end = next((i for i, line in enumerate(lines[1:], 1) if line.strip() == '---'), None)
         if end is None:
             return False
         lines = lines[end + 1:]
-    heading = next((line.strip() for line in lines if line.strip()), '')
-    protected = r'\b(?:research|architecture|(?:implementation|migration) plan)\b'
-    return bool(
-        heading.startswith('# ')
-        and re.search(protected, heading, re.IGNORECASE)
-        and re.search(protected, title or '', re.IGNORECASE)
+    previous = ''
+    for _, line, kind in _classify_body_lines(lines, start_lineno=1):
+        if kind != 'prose':
+            previous = ''
+            continue
+        if re.match(r'^ {0,3}#{1,6}[ \t]+', line) and protected.search(line):
+            return True
+        if re.fullmatch(r' {0,3}(?:=+|-+)[ \t]*', line) and protected.search(previous):
+            return True
+        previous = line if re.match(r'^ {0,3}[^ \t#>]', line) else ''
+    return False
+
+
+def verified_modeless_pi(record, row):
+    plan = record.get('mode_plan')
+    return (
+        row.get('Provider') == 'pi'
+        and row.get('AvailableModes') == []
+        and row.get('Thinking') in (None, '', '-')
+        and record.get('thinking') is None
+        and isinstance(plan, dict)
+        and plan.get('mechanism') == 'modeless-pi'
+        and plan.get('evidence') == 'source-modeless'
+        and plan.get('mode_id') is None
     )
 
 
@@ -1815,9 +1838,12 @@ class Service:
                         if require_judgment:
                             raise SessionError('cannot verify judgment effort') from None
                     effort = thinking_ident(spec[2]) if len(spec) == 3 else None
-                    if require_judgment and effort is not None:
+                    if require_judgment:
                         effort = _lc_scarce.cap_thinking_for_profile(effort, 'coordination', require_judgment=True)
-                        if effort is None or effort.lower() not in _lc_scarce.JUDGMENT_EFFORTS:
+                        if (
+                            (effort is None and target_provider != 'pi')
+                            or (effort is not None and effort.lower() not in _lc_scarce.JUDGMENT_EFFORTS)
+                        ):
                             raise SessionError('unverified judgment effort')
                     if target_provider == source.get('Provider') and target_model == source.get('Model'):
                         raise SessionError('candidate matches scarce predecessor')
@@ -2001,8 +2027,6 @@ class Service:
         if scope_profile is not None:
             if scope_profile not in ade_lifecycle.VALID_WORK_PROFILES or scope_profile == 'done':
                 raise SessionError(f'unsupported handoff --scope-profile: {scope_profile!r}')
-            if work_profile is None and not auto_route_best:
-                raise SessionError('--scope-profile requires --work-profile or --auto-route')
         explicit_provider = None if requested_provider is None else provider_model_ident(requested_provider)
         explicit_thinking = None if requested_thinking is None else thinking_ident(requested_thinking)
         explicit_title = None if requested_title is None else title_ident(requested_title)
@@ -2023,6 +2047,7 @@ class Service:
             retry_title = None
             inherited_goal = None
             inherited_goal_source = None
+            replacement = None
             if (isinstance(existing, dict) and existing.get('status') == 'creation-refused'
                     and existing.get('home') == str(self.home) and existing.get('kind') == 'handoff'
                     and existing.get('predecessor') == predecessor and existing.get('successor') is None
@@ -2061,6 +2086,7 @@ class Service:
                 if explicit_reason is None and isinstance(existing.get('reason'), str) and existing['reason'].strip():
                     with contextlib.suppress(SessionError):
                         explicit_reason = reason_ident(existing['reason'])
+                replacement = existing
                 existing = None
             if (isinstance(existing, dict) and existing.get('home') == str(self.home)
                     and existing.get('kind') == 'handoff' and existing.get('predecessor') == predecessor
@@ -2114,6 +2140,7 @@ class Service:
                 self.rename_abandoned_successor(existing, reason=dead_cause)
                 if isinstance(existing.get('abandoned_successor_rename'), dict):
                     abandoned_attempts[-1]['rename'] = existing['abandoned_successor_rename']
+                replacement = existing
                 existing = None
             if isinstance(existing, dict) and existing.get('status') == 'retry-ready':
                 if existing.get('home') != str(self.home) or existing.get('predecessor') != predecessor:
@@ -2155,6 +2182,7 @@ class Service:
                 self.rename_abandoned_successor(existing, reason='superseded-by-retry')
                 if retry_history and isinstance(existing.get('abandoned_successor_rename'), dict):
                     retry_history[-1]['rename'] = existing['abandoned_successor_rename']
+                replacement = existing
                 existing = None
             if existing:
                 if (not isinstance(existing, dict) or existing.get('home') != str(self.home)
@@ -2171,9 +2199,13 @@ class Service:
                     raise SessionError('existing transaction has a different requested goal; no create replayed')
                 if explicit_reason is not None and existing.get('reason') != explicit_reason:
                     raise SessionError('existing transaction has a different requested reason; no create replayed')
-                if scope_profile is not None:
+                if work_profile is not None or auto_route_best or scope_profile is not None:
                     routing = existing.get('lifecycle_routing')
-                    if not isinstance(routing, dict) or routing.get('attested_scope_profile') != scope_profile:
+                    if not isinstance(routing, dict) or (
+                            (work_profile is not None or auto_route_best)
+                            and routing.get('work_profile') != (work_profile or 'coordination')):
+                        raise SessionError('existing transaction has a different work profile; no create replayed')
+                    if scope_profile is not None and routing.get('attested_scope_profile') != scope_profile:
                         raise SessionError('existing transaction has a different scope attestation; no create replayed')
                 prior = existing.get('identity') if isinstance(existing.get('identity'), dict) else None
                 if prior is not None and (
@@ -2205,6 +2237,32 @@ class Service:
                     raise SessionError('existing transaction was not launched with this window exception; '
                                        'no create replayed')
                 return existing  # duplicate/ambiguous creation is never replayed
+            retained_scope = None
+            retained_judgment = False
+            inherited_attestation = False
+            if replacement is not None and 'lifecycle_routing' in replacement:
+                prior_routing = replacement['lifecycle_routing']
+                if not isinstance(prior_routing, dict):
+                    raise SessionError('prior automatic route is unreadable; no replacement launched')
+                if explicit_provider is not None or route_kind is not None:
+                    raise SessionError('automatic handoff replacement must keep lifecycle routing')
+                prior_work = prior_routing.get('work_profile')
+                retained_scope = prior_routing.get('scope_profile', prior_work)
+                prior_attested = prior_routing.get('attested_scope_profile')
+                valid_profiles = ade_lifecycle.VALID_WORK_PROFILES[1:]
+                if (
+                    prior_work not in valid_profiles or retained_scope not in valid_profiles
+                    or (prior_attested is not None and prior_attested not in valid_profiles)
+                ):
+                    raise SessionError('prior automatic route has invalid scope evidence; no replacement launched')
+                if work_profile is None and not auto_route_best:
+                    work_profile = prior_work
+                if scope_profile is None and prior_attested is not None:
+                    scope_profile = prior_attested
+                    inherited_attestation = True
+                retained_judgment = prior_routing.get('judgment_floor') is True
+            if scope_profile is not None and work_profile is None and not auto_route_best:
+                raise SessionError('--scope-profile requires --work-profile or --auto-route')
             if window_exception is not None:
                 # Per-session context-window exception (issue #1301 part 2): fail closed before anything is created.
                 # Checked only here, once a NEW launch is certain: a replay of a handoff that already used the
@@ -2293,14 +2351,16 @@ class Service:
                 profile = work_profile or 'coordination'
                 brief_data = read_regular(checkpoint, chk_cap)
                 classified_checkpoint_sha = digest(brief_data)
+                if inherited_attestation and classified_checkpoint_sha != replacement.get('checkpoint_sha256'):
+                    raise SessionError('changed checkpoint requires a fresh --scope-profile attestation')
                 protected_brief = protected_handoff_brief(brief_data.decode('utf-8'), usable_title(source.get('Name')))
-                minimum_profiles = [profile]
+                minimum_profiles = [profile, retained_scope or profile]
                 if scope_profile is not None:
                     minimum_profiles.append(scope_profile)
                 if protected_brief:
                     minimum_profiles.append('complex_code')
                 admitted_scope = max(minimum_profiles, key=ade_lifecycle.VALID_WORK_PROFILES.index)
-                require_judgment = lead_floor or admitted_scope in ade_lifecycle.JUDGMENT_PROFILES
+                require_judgment = lead_floor or retained_judgment or admitted_scope in ade_lifecycle.JUDGMENT_PROFILES
                 if (
                     require_judgment
                     and explicit_thinking is not None
@@ -3363,6 +3423,14 @@ class Service:
             if self.actor() != record.get('successor'):
                 raise SessionError('only exact recorded successor can acknowledge')
             succ_row = self.verify_successor(record)
+            routing = record.get('lifecycle_routing')
+            if isinstance(routing, dict) and routing.get('judgment_floor') is True:
+                from ade_lifecycle import JUDGMENT_EFFORTS
+
+                effort = succ_row.get('Thinking')
+                high_effort = isinstance(effort, str) and effort.lower() in JUDGMENT_EFFORTS
+                if not high_effort and not verified_modeless_pi(record, succ_row):
+                    raise SessionError('successor judgment effort is unverified; preserve predecessor')
             if isinstance(record.get('goal'), str) and record['goal']:
                 self.inspect_goal_carry(record, succ_row)
                 if record.get('goal_state') == 'mismatch':
@@ -3383,7 +3451,6 @@ class Service:
                 raise SessionError('ack must attest token, checkpoint digest, HEAD and next action')
             safe_ack = {k: ack[k] for k in ('token', 'checkpoint_sha256', 'head', 'next_action')}
             safe_ack['agent_id'] = record['successor']
-            routing = record.get('lifecycle_routing')
             attested_scope = routing.get('attested_scope_profile') if isinstance(routing, dict) else None
             if attested_scope is not None:
                 if ack.get('scope_profile') != attested_scope:
@@ -5622,12 +5689,18 @@ class Service:
             record['model'], resolve_model_alias(record['provider'], record['model']),
         )
         effort = row.get('Thinking')
-        modeless = effort in (None, '', '-') and record.get('thinking') is None
-        high_effort = isinstance(effort, str) and effort.lower() in ade_lifecycle.JUDGMENT_EFFORTS
+        modeless = verified_modeless_pi(record, row)
+        normalized_effort = effort.lower() if isinstance(effort, str) else None
+        high_effort = normalized_effort in ade_lifecycle.JUDGMENT_EFFORTS
         verified_judgment = (
             same_model and selected['kind'] == 'judgment' and (high_effort or modeless)
         )
         result.update(admitted_scope_profile=admitted, route_kind=selected['kind'])
+        if (
+            work_profile != 'done' and selected['kind'] == 'judgment' and not modeless
+            and not high_effort and normalized_effort not in ade_lifecycle.EFFORT_RANK
+        ):
+            return {**result, 'reason': 'judgment-effort-readback-unverified'}
         if work_profile == 'done' or verified_judgment or (
             same_model and profiles.index(work_profile) <= profiles.index(admitted)
             and work_profile not in ade_lifecycle.JUDGMENT_PROFILES
