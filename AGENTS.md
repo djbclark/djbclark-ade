@@ -184,6 +184,9 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    (keeping Paseo parent metadata; proposed separate-workspace label `INTERACTIVE <repo> (<task>)`), include the exact
    designation `{<7-char> (<full-UUID>) <project>/<window>/<tab>}` and workspace ID for the actual tab/window the human
    needs, and say where the interaction occurs (e.g., phone overlay vs Paseo tab) ([docs/ref-labels.md](docs/ref-labels.md), [docs/workspace-layout.md](docs/workspace-layout.md)).
+   Pair every Paseo designator with its live UI-visible name (operator ruling 2026-12-10).
+   Use the computer name with `srv_…`, project name with `prj_…`, workspace sidebar title with `wks_…`,
+   and tab title with the agent UUID. Use `?` when live readback cannot verify a name.
 6. **Flag best-practice deviations** and propose the improvement, but don't
    relitigate decisions the operator made knowingly.
 7. **Routing discipline**: route per `bin/route_agent.py policy --md`, the one copy of the numbers (2026-11-07: built
