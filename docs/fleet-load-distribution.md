@@ -307,6 +307,18 @@ Stored in `ade.fleet.v1.interactive` and mirrored locally at `~/.local/state/djb
    - **Cross-host `completion-notice --lead-ack`:** When `--lead-ack --done <localDonePath>` finds sibling `.remote.json`, it inspects `{target_server_id, worker_id}` on the target daemon, sends the prompt ack via paired `{target_server_id, worker_id}` once idle, writes `localDonePath.ack`, **and** mirrors `remoteDonePath.ack` onto the target host so target-host `ade-tidy` and `archive-window` unblock cleanly.
 6. **Remote archiving & cleanup:**
    - `ade-worker-run archive-window --target-host <host>` verifies `.done.ack`, pushed branch (`git ls-remote`), and clean worktree on the target host before archiving finished remote workers.
+   - To archive a single remote worker, check the current report, handling proof, live agent state, and worktree claim using
+     [tidy §G](../skills/tidy/SKILL.md). An active claim keeps the worker tab open.
+   - Native Paseo `--host` takes a connection endpoint. Match the online peer by `serverId` in
+     `paseo host ls --json` and use its configured endpoint. A `targetDescription` that is a standard WSS
+     origin can be verified directly with `agent inspect`. A custom WebSocket path requires the full
+     configured URL. An SSH display description gives the daemon port for `ssh://<host>?daemonPort=<port>`.
+     The SSH selector defaults to daemon port 6767. Fleet labels such as `vps-hub` go to ADE's `--target-host` selector.
+   - Inspect the worker through that endpoint. Immediately before archive, require its exact full UUID in
+     `paseo --host <endpoint> ls -g --json`. This prevents the native CLI's [title fallback](workspace-layout.md#renaming)
+     from resolving to a different tab. After the tidy checks pass, run
+     `paseo --host <endpoint> agent archive <agent-id> --json` without force. Check the returned ID
+     and inspect the same UUID for `Archived: true`.
 
 ---
 
