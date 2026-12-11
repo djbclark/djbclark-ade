@@ -95,16 +95,20 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
      blocking queued `paseo send` delivery and keeping quiet gates stuck —
      contradicting the earlier assumption that it returns an empty `A1:` in
      ~1 s.
-   - **Keep Plan Mode active and pre-card prose single-line with no `Ref:` (`~/CLAUDE.md` item 11, updated 2026-12-01):**
+   - **Keep Plan Mode active and emit zero pre-card prose in the same turn as `ask_question` (`~/CLAUDE.md` item 11, updated 2026-12-10):**
      1. Under `gemini-pro-orchestrator*` (`cortex/core/planexecute`), calling `exit_plan_mode`
         switches the turn to `gemini-flash-worker-agy`, whose execution prompt forbids asking
         the user questions and silently drops `ask_question` calls. Keep Plan Mode active
         across **all** `ask_question` cards and call `exit_plan_mode` only after the final
         answer (or call `enter_plan_mode` before the next card).
-     2. Even inside Plan Mode, multi-section (`**I.**`/`**II.**`) prose or a `Ref:` line
-        before `ask_question` can cause Gemini to hit `<EOS>` without emitting the tool call
-        (`docs/ref-labels.md` Part B item 1). Keep pre-card text to one short line (rule 2.5)
-        and reserve `Ref:` strictly for the turn-ending closing reply.
+     2. Inside Plan Mode, emitting **any** pre-card prose in the same assistant turn before
+        `ask_question` — even a single short queue line with markdown links — can cause Gemini
+        (`gemini-pro-orchestrator` Carbon, observed 2026-12-10) to terminate on `<EOS>` without
+        emitting the `ask_question` tool call. Emit `ask_question` as the turn's first output
+        with zero pre-card text; send any queue list or clickable links needed *before* deciding
+        (rule 2.6a) in an earlier message (non-decision summary links may wait for the closing
+        summary), note `(Queued #N)` briefly inside `question`, and reserve `Ref:` strictly for the
+        turn-ending closing reply.
    - **Recovery (`"2 then 1"` ruling, 2026-11-23):** to recover a session stuck
      in a hung `ask_question` turn, verify the stall with `bin/ade-unstick-ask --check --only-agent UUID`.
      Check [local control eligibility](../../docs/messaging-architecture.md#eligible-local-control).

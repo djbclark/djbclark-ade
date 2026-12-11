@@ -15,7 +15,9 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
-155. **Restore Pi question extension on mac** (2026-12-10; verified by `efd177cb`): `docs/pi-services.md` says every Pi host includes `npm:@juicesharp/rpiv-ask-user-question`, but `mac` (`srv_Tx7RCZhoP1fs`) lacks the package in `~/.pi/agent/settings.json`. The `com.djbclark.hourly-updates` LaunchAgent never calls `bin/ade-tool-updates` and its `PATH` omits `~/.local/bin`; `20-pi-extensions` skips when it cannot find `pi`. Wire the updater into the mac schedule with the user bin directory on its runtime `PATH`, then verify the package in Pi settings and a working question prompt on mac.
+156. **Restore Pi question extension on mac** (2026-12-10; verified by `efd177cb`): `docs/pi-services.md` says every Pi host includes `npm:@juicesharp/rpiv-ask-user-question`, but `mac` (`srv_Tx7RCZhoP1fs`) lacks the package in `~/.pi/agent/settings.json`. The `com.djbclark.hourly-updates` LaunchAgent never calls `bin/ade-tool-updates` and its `PATH` omits `~/.local/bin`; `20-pi-extensions` skips when it cannot find `pi`. Wire the updater into the mac schedule with the user bin directory on its runtime `PATH`, then verify the package in Pi settings and a working question prompt on mac.
+
+155. **Dedicated read-only GitHub App installation token for frdminc fleet/ADE reads (Phase 2 quota isolation)** (2026-12-10; operator): route read-only ADE and fleet GitHub API calls targeting `frdminc/*` (and optionally `djbclark/*`) through a dedicated read-only GitHub App installation token so fleet automation gets an independent 5,000 REST + 5,000 GraphQL/hr bucket separate from `djbclark` personal PATs used by interactive `gh`, Paseo, and third-party upstream OSS repos (Phase 1 ETag/GraphQL/reserve fixes across Paseo, Ops `fleet-watch`, and ADE land first).
 
 154. **Automatic recovery of errored project leads** (operator, 2026-12-08): build a supervised, idempotent recovery controller that verifies failed owners and fresh routing evidence, launches a gated successor, and transfers owned work and claims through the existing role recovery procedure for enrolled projects. Prove failure recovery and a same-host pilot before unattended rollout. See [planned automatic project-lead recovery](nats-coordination.md#planned-automatic-project-lead-recovery) and the controlled recovery primitive from [#1126](https://github.com/djbclark/djbclark-ade/issues/1126).
 
@@ -234,8 +236,9 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
     residual (2026-11-10): inventory + `ade-sched list`/`diff` + doctor drift landed (never unload foreign);
     launchd + systemd + cron + paseo schedule reconcile + `jobs.json` ownership ledger write path landed (S4b host backends complete);
     S5a originally accompanied setup, but security implementation is deferred by the 2026-11-08 operator ruling;
-    S9 plans cloud-agent communication last, after signing and the earlier sections, and builds only with headroom
-    (design slice: `docs/s9-cloud-paseo.md`, 2026-11-10 — prerequisites, non-goals, paper phases; no live wiring).
+    S9 cloud-agent communication Phases 0–3 shipped (PRs #1356, #1357, #1359, #1361, #1375, #1394, #1395, #1397;
+    `site-djbclark#357` + live cutover `597cd66`), with `wss://cloud-nats.fiefd.com:443` live on `vps-hub` and dated
+    2026-12-10 Phase-1 vendor probes recorded in `docs/s9-cloud-paseo.md` (explicit/opt-in dispatch; S9.4b off).
     Overall and local coordination now share the local lead.
 
 33. **Pi-only third-party client** (operator, 2026-11-08): migration and archive-only history search shipped;

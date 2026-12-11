@@ -277,9 +277,12 @@ pages. On a host with the `model-routing` skill (effort folded into it 2026-11-0
    Then `python3 -I scripts/research_check.py probe <each report file>`:
    exit 0 means every probed route can search, exit 1 lists the ones that
    cannot. The lead's own probe uses its own tools and walks the full web
-   ladder before declaring a route dead: the client's MCP rungs (Firecrawl,
-   `exa`, `parallel-search`, `jina`), built-in WebSearch/WebFetch, Composio
-   (`paper-search` for papers). `bin/ade-web` provides the bounded shell ladder (search/fetch/check);
+   ladder before declaring a route dead: built-in Google Search first whenever
+   the runtime provides direct access (such as Antigravity's native `search_web`
+   Google Search grounding tool, 2026-12-10; still open and save cited URLs with
+   a fetch tool because grounding summaries and snippets are leads, not verbatim
+   evidence), then the client's MCP rungs (Firecrawl, `exa`, `parallel-search`,
+   `jina`), built-in WebSearch/WebFetch, Composio (`paper-search` for papers). `bin/ade-web` provides the bounded shell ladder (search/fetch/check);
    see [web access](references/web-access.md) for providers, attempts and exits.
    Fix a harness failure at the root in `~/src/djbclark-ade` (code, not only
    docs); do not just route around it, then say what you changed.

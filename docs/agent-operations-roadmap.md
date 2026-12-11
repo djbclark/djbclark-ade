@@ -1,6 +1,6 @@
 # Agent operations roadmap: names, attention, delivery, and cleanup
 
-**Status:** proposed design, 2026-12-08. This document records the operator's connected roadmap; it does not claim that
+**Status:** proposed design, 2026-12-08 (amended 2026-12-10 for ratified 4-class queue-to-steer and Plan C/F execution rulings). This document records the operator's connected roadmap; it does not claim that
 the proposed observer, queue API, or unattended lifecycle actions are implemented. Paseo owns daemon-level queue behavior.
 
 - **Already shipped in `djbclark-ade`:** `ade-window-name`, `ade_ws_autoname.py`, `docs/workspace-layout.md` box/label
@@ -57,17 +57,24 @@ inspectable queue, not a repeated alert; resolve them when the agent resumes or 
 Paseo's daemon must expose a reliable queue API/event for pending agent-to-agent messages and PR `change-request-update`
 messages, plus a safe idle/readiness signal. On a recipient's idle transition, drain eligible messages in order with
 stable message IDs and receipts. A queued status means admitted, not delivered; preserve named ACKs and idempotence.
-Do not trigger a steer while the recipient has an active turn or while its provider adapter has unfinished tools,
-compaction, or readiness gates.
+Do not invoke destructive `replaceRunning` / `session.interrupt()`, do not steer Class 3 messages, and do not promote or
+deliver a steer while a provider adapter is mid-tool-execution, inside Codex native `Compact`, on a non-steerable
+adapter (use ADE's `PostToolUse` doorbell instead), while a permission or `ask_question`/`elicitation:*` card is open,
+or while an `ade.nosteer_until` lease holds.
 
 A 2026-12-08 Antigravity queue stall is the motivating case: several queued PR `change-request-update` notifications
 remained held in the queue UI until manually nudged. Keep two separate upstream/fork tracks distinct: the earlier Fork 7
 cherry-pick (`paseo-antigravity-deferred-queue-deadlock`, upstream `getpaseo/paseo#11339`) addressed an earlier
 v0.18.1 deferred-queue deadlock, whereas the later v0.19.2 / Fork 12 regression involves distinct queue-drain gaps
 (`delivery.ts` persisting `inbox.phase='held'` without passive idle auto-drain for peer/system messages, turns held open
-by active tools, and pending compaction/readiness gates). The Paseo repo lead owns the daemon fix and queue API. ADE
-owns a bounded observer/fallback: detect aged queued messages for idle recipients, correlate receipts, and alert once
-with a safe next step. It must not blindly resend, click the UI, or cancel an active run.
+by active tools, and pending compaction/readiness gates). On `2026-12-10` (`/steps`), the operator ratified: (1) shipping a
+carried `frdminc/paseo` fork pick for `getpaseo/paseo#12576` scoping `Stop`-hold to `source === null` human prompts while
+auto-draining `source !== null` peer/system messages on `idle`; (2) implementing the 4-class `max_queue_wait` cooperative
+tool-boundary soft-steer promotion (`120 s` Class 1, `240–300 s` batched Class 2, queue-only Class 3) paired with ADE's
+`PostToolUse` / `ade-doorbell` `{inbox}` hook for non-steerable providers (`antigravity`, Codex `Compact`) so active
+streams are never aborted; and (3) advancing Plan C's daemon queue/readiness API + ADE's deterministic `WATCH all`
+queue-age observer alongside it. The Paseo repo lead owns the daemon fixes and queue API; ADE owns the `PostToolUse`
+doorbell and queue-age observer. It must not blindly resend, click the UI, or cancel an active run.
 
 ## Plan D — Hermes coordinates scripts; it does not own polling loops
 
@@ -138,7 +145,9 @@ does not prevent the failed input; that change is already in v0.19.2. PR #12143 
 regression and fix scoped to `Compact`; do not broaden to other turn kinds until this case is fixed. Preserve these as
 reported evidence and reproduce them on the effective profile before changing configuration.
 
-The Paseo repo lead owns the app-server and queue/session-input fix. The reporting agent completed the read-only local
+The Paseo repo lead owns advancing the `codex-compact-rejected-input-recovery` branch (`4b59c9878`) to a `frdminc/paseo`
+PR and carried fork pick (operator `/steps` ruling `2026-12-10`), alongside the Plan C app-server and queue/session-input
+fixes. The reporting agent completed the read-only local
 reproduction, source trace, and frontier consultation. ADE owns monitoring and coordination: record only privacy-safe
 profile/version/catalog-count and sanitized failure-class telemetry, deduplicate incidents, and use Hermes as a
 script-triggered escalation/orchestration path rather than a second polling loop.

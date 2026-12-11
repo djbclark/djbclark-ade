@@ -162,7 +162,8 @@ Always format local file references in operator-facing replies as explicit
 absolute markdown links (`[label](file:///abs/path)` or
 `[label](file:///abs/path#L10-L20)`), and avoid bare or relative filenames
 inside `ask_question` prompts (put clickable links in the single-line prose
-before the question card, per `skills/steps/SKILL.md` rule 2.5).
+before the question card, per `skills/steps/SKILL.md` rule 2.5, or in an earlier
+message under `skills/steps/SKILL.md` rule 3a.2 for Antigravity Plan Mode).
 
 Why: Paseo's `assistant-file-links` resolves bare or relative filename tokens
 against the agent's `cwd`. For `cwd: ~` leads (and any lead working in a
