@@ -370,6 +370,10 @@ live peers, creating exclusive claims via `ade_claims.py new`, and confirming by
 retirement: if `transcript_capture.status == "error"`, retirement still succeeds and capture is
 recoverable separately post-archive via `transcript_capture.recovery`
 (`~/src/djbclark-ade/bin/ade-transcript-capture capture <PREDECESSOR_UUID>` or re-running `finish`).
+End the completed handoff report with the computer name, Paseo workspace name and ID, window
+name, and tab name from the live `successor_location` in `finish`. Include both names when
+Paseo uses the same name for the workspace and window. If live readback is unverified, re-run
+`finish` to refresh it and report any remaining blocker.
 End this turn after requesting the handoff; stop scheduling project writes.
 
 If the helper refuses before creation, start the successor yourself using

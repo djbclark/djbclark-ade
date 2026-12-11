@@ -17,6 +17,7 @@ import os
 import plistlib
 import re
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -3975,6 +3976,7 @@ class Service:
                 self.record_repo_lead(record, target, source='finish')  # idempotent: updates repo-keyed lead record
                 if not is_cross_host_ft:
                     self.advise_lead_window(record, target)
+                self.record_successor_location(record, target)
                 return record
             deadline = self.clock() + timeout
             refused_running = 0
@@ -4268,6 +4270,7 @@ class Service:
             self.record_repo_lead(record, target, source='finish')
             if not is_cross_host_ft:
                 self.advise_lead_window(record, target)
+            self.record_successor_location(record, target)
             return record
 
     def capture_predecessor_transcript(self, record, target, *, refresh=False):
@@ -4914,6 +4917,50 @@ class Service:
         checks['retire_rename'] = state
         identity['retire_rename'] = detail
         self.save(target, record)
+
+    def live_successor_location(self, successor):
+        """Read the successor's current position from the daemon that is finishing the handoff."""
+        location = {'status': 'unverified', 'computer': None, 'workspace_name': None,
+                    'workspace_id': None, 'window_name': None, 'tab_name': None}
+        try:
+            host = socket.gethostname().partition('.')[0]
+            location['computer'] = host or None
+            agent = self.inspect(successor)
+            if agent.get('Archived') is not False or agent.get('Status') not in ('running', 'idle'):
+                return location
+            rows = self.native('agent', 'ls', '-g')
+            if not isinstance(rows, list):
+                return location
+            matches = [row for row in rows if isinstance(row, dict) and row.get('id') == successor]
+            if len(matches) != 1:
+                return location
+            workspace_id = workspace_ident(matches[0].get('workspaceId'))
+            workspaces = self.native('workspace', 'ls')
+            if not isinstance(workspaces, list):
+                return location
+            matches = [row for row in workspaces if isinstance(row, dict) and row.get('workspaceId') == workspace_id]
+            if len(matches) != 1:
+                return location
+            name, tab = matches[0].get('name'), agent.get('Name')
+            if not all(isinstance(value, str) and value.strip() for value in (host, name, tab)):
+                return location
+            # Paseo exposes the workspace as its window. Report both labels explicitly.
+            return {'status': 'verified', 'computer': host, 'workspace_name': name,
+                    'workspace_id': workspace_id, 'window_name': name, 'tab_name': tab}
+        except (OSError, SessionError):
+            return location
+
+    def record_successor_location(self, record, target):
+        location = self.live_successor_location(record['successor'])
+        record['successor_location'] = location
+        self.save(target, record)
+        if location['status'] == 'verified':
+            self.progress(
+                f"Successor on {location['computer']} → workspace {location['workspace_name']} "
+                f"({location['workspace_id']}) → window {location['window_name']} → tab {location['tab_name']}"
+            )
+        else:
+            self.progress('Successor location unverified. Re-run finish to refresh live Paseo readback.')
 
     def successor_workspace(self, record):
         """The workspace id of the successor's own window, or None when it cannot be told.
