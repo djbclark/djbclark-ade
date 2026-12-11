@@ -82,6 +82,8 @@ WORK_PROFILE_MAX_EFFORT: dict[str, str] = {
 
 EFFORT_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3, "max": 4, "ultracode": 4}
 LEAD_MIN_EFFORT = "high"
+JUDGMENT_EFFORTS = frozenset({LEAD_MIN_EFFORT, "xhigh", "max", "ultracode"})
+JUDGMENT_PROFILES = frozenset({"complex_code", "security_review"})
 
 
 def is_lead_role(role: str | None) -> bool:
@@ -212,6 +214,7 @@ def cap_thinking_for_profile(
     work_profile: str,
     *,
     role: str | None = None,
+    require_judgment: bool = False,
 ) -> str | None:
     """Bound an explicit router reasoning effort for `work_profile` (enforcing `high` floor for leads).
 
@@ -219,7 +222,7 @@ def cap_thinking_for_profile(
     """
     if thinking is None or not isinstance(thinking, str) or not _THINKING_RE.fullmatch(thinking):
         return None
-    if is_lead_role(role):
+    if is_lead_role(role) or require_judgment:
         cur_r = EFFORT_RANK.get(thinking.lower())
         min_r = EFFORT_RANK[LEAD_MIN_EFFORT]
         if cur_r is not None and cur_r < min_r:
@@ -389,6 +392,7 @@ def evaluate_handoff_route(
     current_model: str | None = None,
     current_thinking: str | None = None,
     role: str | None = None,
+    require_judgment: bool = False,
     excluded_pools: Sequence[str] = (),
     runner: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
@@ -415,7 +419,7 @@ def evaluate_handoff_route(
             "candidates_evaluated": [],
             "reason": "no-route-needed-for-done-profile",
         }
-    if lead_floor:
+    if lead_floor or require_judgment:
         # Operator ruling (2026-12-01, home rule 32): a lead makes merge, adversary, and install
         # judgments and must never step down below judgment / high effort regardless of work_profile.
         kinds = ("judgment",)
@@ -542,7 +546,25 @@ def evaluate_handoff_route(
                 excluded.add(svc_name)
                 continue
             target_provider, target_model, routed_effort = parsed
-            target_thinking = cap_thinking_for_profile(routed_effort, work_profile, role=role)
+            target_thinking = cap_thinking_for_profile(
+                routed_effort, work_profile, role=role, require_judgment=require_judgment,
+            )
+            if (
+                (lead_floor or require_judgment)
+                and (
+                    (target_thinking is None and target_provider != "pi")
+                    or (target_thinking is not None and target_thinking.lower() not in JUDGMENT_EFFORTS)
+                )
+            ):
+                evaluated.append({
+                    "kind": kind,
+                    "service": svc_name,
+                    "accepted": False,
+                    "reject_reason": "unverified-judgment-effort",
+                    **floor_info,
+                })
+                excluded.add(svc_name)
+                continue
 
             if role_allowed is not None and svc_name not in role_allowed:
                 evaluated.append({
@@ -1204,6 +1226,7 @@ def evaluate_lifecycle(
     cwd: str | Path = ".",
     lead_id: str = "",
     role: str | None = None,
+    require_judgment: bool = False,
     excluded_pools: Sequence[str] = (),
     compaction_cost_tokens: int = DEFAULT_COMPACTION_COST_TOKENS,
     cold_start_cost_tokens: int = DEFAULT_COLD_START_COST_TOKENS,
@@ -1403,6 +1426,7 @@ def evaluate_lifecycle(
             current_model=current_model,
             current_thinking=current_thinking,
             role=role,
+            require_judgment=require_judgment,
             excluded_pools=excluded_pools,
             runner=runner,
             env=env,
