@@ -1351,7 +1351,11 @@ def paseo_list_workspaces_fn(paseo: str = "paseo", timeout: int = 10, env: Mappi
             try:
                 if client is None:
                     client = paseo_client.PaseoClient(env=tenv, timeout=timeout)
-                rows = client.list_workspaces(include_background=False)
+                try:
+                    # Full descriptors include the derived sidebar name even when the raw title is null.
+                    rows = client.list_workspaces(include_background=False, include_pin_state=True)
+                except paseo_client.DaemonError:
+                    rows = client.list_workspaces(include_background=False)
             except paseo_client.DaemonError as exc:
                 raise OSError(f"paseo daemon list_workspaces failed: {exc}") from exc
             return rows if isinstance(rows, list) else []

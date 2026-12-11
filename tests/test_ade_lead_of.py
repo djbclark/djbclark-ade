@@ -417,6 +417,28 @@ def test_verified_lead_resolves_workspace_and_window_when_inspect_omits_workspac
     assert f"workspace '?' ({WKS_LEAD})" in lead_of.format_designation(A, workspace_id=WKS_LEAD)
 
 
+@pytest.mark.parametrize("full_available", [True, False])
+def test_daemon_workspace_lookup_prefers_live_sidebar_name(monkeypatch, full_available):
+    calls = []
+
+    class Client:
+        def list_workspaces(self, *, include_background, include_pin_state=False):
+            calls.append(include_pin_state)
+            assert include_background is False
+            if include_pin_state:
+                if not full_available:
+                    raise lead_of.paseo_client.DaemonError("desktop descriptors unavailable")
+                return [{"id": WKS_LEAD, "name": "main (myrepo)", "title": None}]
+            return [{"id": WKS_LEAD, "title": None}]
+
+    monkeypatch.setattr(lead_of.paseo_client, "transport_mode", lambda **kwargs: "daemon")
+    monkeypatch.setattr(lead_of.paseo_client, "PaseoClient", lambda **kwargs: Client())
+    lookup = lead_of.paseo_list_workspaces_fn()
+    row, = lookup()
+    assert row.get("name") == ("main (myrepo)" if full_available else None)
+    assert calls == ([True] if full_available else [True, False])
+
+
 def test_worker_exclusions_and_structured_identity_beats_display_title_renames(tmp_path):
     """MED-2 + Codex P1: daemon parent-label/background/internal agents are excluded, while
     structured lead metadata (ade.box=LEAD, registered LEAD window) survives human title renames."""
