@@ -1,0 +1,160 @@
+"""Account isolation and explicit routing for the MIT Claude subscription."""
+
+import json
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+
+import ade_claude_account
+import route_agent as ra
+
+MIT = "claude-mit"
+MAX_EMAIL = "active-max@example.test"
+
+
+@pytest.fixture
+def account(monkeypatch):
+    acct = ra._configured_claude_accounts()[MIT]
+    providers = {MIT: ade_claude_account.provider_entry(acct)}
+    monkeypatch.setattr(ra, "active_claude_account", lambda: MAX_EMAIL)
+    monkeypatch.setattr(ra, "_paseo_config_providers", lambda: providers)
+    monkeypatch.setattr(ade_claude_account, "status_row", lambda _acct, **_kwargs: {"ready": True})
+    return acct, providers
+
+
+@pytest.fixture
+def quota(account):
+    acct, _ = account
+    return {
+        "claude": {"remaining": 65, "age_s": 60},
+        MIT: {
+            "account": acct.email, "vendor": "anthropic", "pool_id": "anthropic:subscription",
+            "remaining": 45, "windows": {"5-hour": 45, "weekly": 94}, "age_own": True, "age_s": 60,
+        },
+    }
+
+
+def aiuse_row(email, remaining, **fields):
+    return {
+        "provider": "claude", "vendor": "anthropic", "pool_id": "anthropic:subscription",
+        "account": email, "pool_family": "default", "age_seconds": 60,
+        "headroom_percent": remaining, "usable_now": True, "binding_window": "Claude Code 5-hour",
+        "windows": [{"label": "Claude Code 5-hour", "remaining_percent": remaining},
+                    {"label": "Claude Code weekly", "remaining_percent": 94}],
+        **fields,
+    }
+
+
+def paseo_row(email, remaining, source="claude"):
+    return {
+        "sourceId": source, "account": {"label": email}, "fetchedAt": datetime.now(UTC).isoformat(),
+        "report": {"status": "available", "windows": [{"label": "Session", "remainingPct": remaining}]},
+    }
+
+
+def test_snapshot_isolates_account_quota_and_excludes_pro_display_row(monkeypatch, account):
+    acct, _ = account
+    payload = {"fresh": True, "age_seconds": 60, "available": [
+        aiuse_row(MAX_EMAIL, 63),
+        aiuse_row(f" {acct.email.upper()} ", 45),
+    ]}
+    reports = [
+        paseo_row(MAX_EMAIL, 67),
+        paseo_row(acct.email.upper(), 2),
+        paseo_row(acct.email, 1, source=MIT),
+    ]
+    monkeypatch.setattr(ra, "_read_snapshot_file", lambda: ([], None))
+    monkeypatch.setattr(ra, "_aiuse_wanted", lambda: True)
+    monkeypatch.setattr(ra, "aiuse_available", lambda _: (payload, "test aiuse"))
+    monkeypatch.setattr(ra, "paseo_usage", lambda _: (reports, "test Paseo"))
+    quota, _ = ra.load_snapshot()
+    assert quota["claude"]["remaining"] == 63
+    assert quota["claude"]["other_accounts"][0]["account"].lower() == acct.email
+    assert quota[MIT]["remaining"] == 45
+    assert quota[MIT]["account"] == acct.email
+    assert quota[MIT]["age_own"] is True
+
+    # The GUI report's exact label is useful for exclusion, but cannot fund a route.
+    payload["available"][1]["pool_id"] = "anthropic:other"
+    quota, _ = ra.load_snapshot()
+    assert quota["claude"]["remaining"] == 63
+    assert MIT not in quota
+
+
+@pytest.mark.parametrize(("kind", "model"), [
+    ("code", "claude-sonnet-5-5"),
+    ("judgment", "claude-opus-5-5"),
+    ("bulk", "claude-haiku-5-5"),
+])
+def test_explicit_mit_selects_verified_exact_model(quota, kind, model):
+    choice = ra.route(kind, quota=quota, account_pool=MIT)
+    assert choice.service.name == MIT
+    assert choice.model.split()[0] == model
+    assert f"--provider {MIT}/{model}" in choice.dispatch
+
+
+@pytest.mark.parametrize("invalid_fields", [
+    {"account": MAX_EMAIL},
+    {"pool_id": "anthropic:other"},
+    {"age_s": None},
+    {"age_s": ra.STALE_SOFT + 1},
+    {"age_own": False},
+    {"windows": {"5-hour": 45, "weekly": None}},
+    {"remaining": 19, "windows": {"5-hour": 19, "weekly": 94}},
+])
+def test_explicit_mit_refuses_unproven_quota_without_fallback(quota, invalid_fields):
+    quota[MIT].update(invalid_fields)
+    assert ra.route("code", quota=quota, account_pool=MIT) is None
+
+
+def test_explicit_default_waives_low_bid_cap_and_preserves_seat_and_floor(quota):
+    assert ra.route("judgment", quota=quota, role="keeper").service.name == "claude"
+    assert ra.route("judgment", quota=quota, account_pool="claude").service.name == "claude"
+    assert ra.route("judgment", quota=quota, account_pool="claude", role="techno-euphora-lead") is None
+    assert ra.route("judgment", quota=quota, account_pool="claude", min_headroom=66) is None
+    assert ra.route("code", quota=quota, account_pool=MIT, role="keeper") is None
+
+
+def test_stock_mit_frontier_is_refused_on_cli(monkeypatch, quota, capsys):
+    monkeypatch.setattr(ra, "load_snapshot", lambda: (quota, 60))
+    assert ra.main(["route", "--kind", "frontier", "--account-pool", MIT, "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["service"] is None
+    assert "frontier model is not configured and verified for this account" in result["reason"]
+    assert not any(reason.startswith("claude:") for reason in result["skipped"])
+    assert ra.classify_frontier_consumer("claude-mit/fable")[0] == "indeterminate"
+
+
+def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch, quota, account):
+    acct, providers = account
+    svc = ra.BY_NAME[MIT]
+    svc = replace(svc, good_at={**svc.good_at, "frontier": 1},
+                  models={**svc.models, "frontier": "claude-fable-5-2 --effort high"})
+    monkeypatch.setattr(ra, "BY_NAME", {**ra.BY_NAME, MIT: svc})
+    monkeypatch.setattr(ra, "SERVICES", [svc if item.name == MIT else item for item in ra.SERVICES])
+    assert ra.reservation_peers(MIT, quota) == {MIT}
+    assert MIT not in ra.reservation_peers("claude", quota)
+    refusals = []
+    assert ra.plan(["frontier"], quota=quota, account_pool=MIT, refusals=refusals) == [("frontier", None)]
+    assert "no fresh account-matched Fable sublimit" in refusals[0]
+
+    quota[MIT].update(sublimits={"fable": 59}, sublimit_ages={"fable": 25})
+    [first, second] = ra.plan(["frontier", "frontier"], quota=quota, account_pool=MIT)
+    assert first[1].service.name == MIT
+    assert second == ("frontier", None)
+    remaining = ra.subtract_reservations(quota, [{"pool": MIT, "estimate_pct": 10}])
+    assert remaining["claude"] == quota["claude"]
+    assert remaining[MIT]["sublimits"]["fable"] == 49
+    for model in ("fable", "claude-fable-5-2"):
+        assert ra.classify_frontier_consumer(f"{MIT}/{model}", provider_meta=providers) == ("frontier", MIT, None)
+    assert ra.classify_frontier_consumer(f"{MIT}/claude-mythos-5-2", provider_meta=providers)[0] == "indeterminate"
+
+    # A once-valid reservation cannot admit after the provider has been rebound.
+    providers[MIT]["env"] = {"CLAUDE_CONFIG_DIR": str(Path(acct.config_dir).parent / "rebound")}
+    assert ra.classify_frontier_consumer(f"{MIT}/fable", provider_meta=providers)[0] == "indeterminate"
+    assert ra.route("code", quota=quota, account_pool=MIT) is None

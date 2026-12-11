@@ -4199,6 +4199,74 @@ def test_frontier_launch_with_valid_reservation_launches_and_auto_attaches_consu
     assert any(c["argv"][0] == "run" for c in calls())
 
 
+def _named_claude_profile(tmp_path, monkeypatch, provider, *, checked_account=True):
+    """Install a provider declaration in the stub daemon home, with an isolated account directory."""
+    home = tmp_path / "operator-home"
+    monkeypatch.setenv("HOME", str(home))
+    account = home / ".claude-accounts" / ("pro" if checked_account else "different-account")
+    account.mkdir(parents=True, mode=0o700)
+    paseo_home = Path(os.environ["PASEO_HOME"])
+    paseo_home.mkdir()
+    config = {"agents": {"providers": {provider: {"extends": "claude", "env": {"CLAUDE_CONFIG_DIR": str(account)}}}}}
+    (paseo_home / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("model,pool,holder,diagnostic", [
+    ("fable", "claude-mit", LEAD, None),
+    ("claude-fable-5-2", "claude-mit", LEAD, None),
+    ("fable", "claude", LEAD, "is for pool 'claude', not 'claude-mit'"),
+    ("fable", "claude-mit", OTHER_LEAD, "not lead"),
+])
+def test_frontier_launch_uses_exact_named_claude_account_reservation(tmp_path, monkeypatch, capsys,
+                                                                    model, pool, holder, diagnostic):
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    original = _write_ledger_row(ledger_path, rid="fr-mit", pool=pool, state="held", holder=holder)
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    provider = f"claude-mit/{model}"
+
+    def verified_profile(provider_spec, model_spec, *, kind):
+        assert (provider_spec, model_spec, kind) == (provider, "", "frontier")
+        # Exercise the future launcher contract even while live MIT Fable is disabled.
+        return "frontier", "claude-mit", None
+
+    monkeypatch.setattr(router, "classify_frontier_consumer", verified_profile)
+    rc = mod.main(["--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-mit", "--",
+                   "--provider", provider, "--label", "ade.kind=frontier", "--no-wait", "Review PR"])
+    streams = capsys.readouterr()
+    if diagnostic is not None:
+        assert rc == 1 and diagnostic in streams.err, streams.err
+        assert not calls()
+        assert json.loads(ledger_path.read_text())["r"] == [original]
+        return
+
+    assert rc == 0, streams.err
+    out = json.loads(streams.out)
+    assert out["agentId"] == AGENT and out["reservationId"] == "fr-mit" and out["reservationAttached"] is True
+    saved, = json.loads(ledger_path.read_text())["r"]
+    assert saved["pool"] == "claude-mit" and saved["consumers"] == [AGENT]
+    launch, = [c["argv"] for c in calls() if c["argv"][0] == "run"]
+    assert launch[launch.index("--provider") + 1] == provider
+
+
+@pytest.mark.parametrize("provider,model,checked_account", [
+    ("claude-mit", "fable", True),
+    ("claude-mit", "claude-mythos-5-2", True),
+    ("claude-mit", "fable", False),
+    ("claude-unmapped", "fable", True),
+])
+def test_frontier_launch_refuses_unverified_claude_account_or_model(tmp_path, monkeypatch, provider,
+                                                                  model, checked_account):
+    ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _named_claude_profile(tmp_path, monkeypatch, provider, checked_account=checked_account)
+    original = _write_ledger_row(ledger_path, rid="fr-mit", pool="claude-mit", state="held")
+    res = run("--lead", LEAD, "--slice", "rev1", "--cwd", "/repo", "--reservation", "fr-mit", "--",
+              "--provider", f"{provider}/{model}", "--label", "ade.kind=frontier", "--no-wait", "Review PR")
+    assert res.returncode == 1 and "cannot verify frontier launch" in res.stderr, res.stderr
+    assert not calls()
+    assert json.loads(ledger_path.read_text())["r"] == [original]
+
+
 def test_frontier_launch_accepts_shares_pool_peer_reservation_and_attaches(tmp_path, monkeypatch):
     ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-neon-1", pool="antigravity-neon", state="held")

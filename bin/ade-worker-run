@@ -1830,8 +1830,8 @@ def plan_frontier_reservation(
     Returns a `FrontierPlan` (to be atomically claimed right before `paseo run`) when this launch requires or binds a
     reservation, or None for an ordinary non-frontier launch with no `--reservation`. Fails closed (`Refused`) on
     billing/backend/account `--env`/`-e` overrides (checked BEFORE early non-frontier return), non-allowlisted `--env`/`-e`
-    on frontier launches, indeterminate frontier-capable selections (unset model on codex/claude, unmapped profiles like
-    claude-mit/fable), an isolated test ledger targeting the live Paseo daemon, missing/unknown/expired/non-held/
+    on frontier launches, indeterminate frontier-capable selections (an unset model or an account profile without a
+    verified routing pool), an isolated test ledger targeting the live Paseo daemon, missing/unknown/expired/non-held/
     wrong-holder/wrong-pool/already-claimed reservations, or an unreadable ledger.
     """
     # Always screen billing/backend/account env overrides before any early non-frontier return (Round-4 MEDIUM-5).
