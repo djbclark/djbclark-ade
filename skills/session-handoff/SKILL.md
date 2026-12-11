@@ -95,13 +95,14 @@ read.
    to lead — verify its claims against the repo before trusting them.
    The helper does all of this mechanically and prefers a fresher
    authenticated repo mirror automatically — it is
-   `claude/hooks/handoff-tools/session_log.py` in this skill's own repo
-   (`~/.claude/hooks/handoff-tools` symlinks to it), **not** on `PATH`
-   and **not** in `bin/`. Run it through `uv` to supply PyYAML on clean seats.
+   `claude/hooks/handoff-tools/session_log.py` in this skill's own repo.
+   Run it from the source checkout through `uv` so clean seats can use it
+   without a hook installation or local PyYAML environment. Substitute the
+   absolute checkout path if it lives outside `~/src/djbclark-ade`.
    The `read` command needs both `--state-root` and `--dir`.
 
        uv run --no-project --with pyyaml python \
-         ~/.claude/hooks/handoff-tools/session_log.py read \
+         ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py read \
          --state-root ~/.local/state/handoffs \
          --dir ~/.local/state/handoffs/<repo>/<task> \
          [--repo-dir <repo-checkout>]
@@ -251,7 +252,7 @@ freshness-filtered `discover` subcommand instead (#1183):
 1. Run:
 
        uv run --no-project --with pyyaml python \
-         ~/.claude/hooks/handoff-tools/session_log.py discover \
+         ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py discover \
          --state-root ~/.local/state/handoffs [--max-age-days 7] [--repo-dir <repo>]
 
    By default this returns only fresh chains (`<= 7` days old, newest first),
@@ -278,7 +279,7 @@ Use the helper — it owns caps, sidecar folding, atomicity, git anchoring,
 and pointer bookkeeping so you don't have to get them right by hand:
 
     uv run --no-project --with pyyaml python \
-      ~/.claude/hooks/handoff-tools/session_log.py write \
+      ~/src/djbclark-ade/claude/hooks/handoff-tools/session_log.py write \
       --state-root ~/.local/state/handoffs
 
 with the JSON payload on stdin (`session_id`, `writer`, `chain`,
