@@ -248,8 +248,8 @@ def test_discover_uses_watcher_role_and_reports_display_titles(tmp_path):
          "labels": {"ade.chain": A}, "title": "LEAD djbclark-ade"},
     ]
     ws = [
-        {"workspaceId": WKS_OTHER, "title": "WATCH load"},
-        {"workspaceId": WKS_LEAD, "title": "LEAD djbclark-ade (Wave 7)"},
+        {"id": WKS_OTHER, "title": "WATCH load"},
+        {"id": WKS_LEAD, "title": "LEAD djbclark-ade (Wave 7)"},
     ]
     cands = lead_of.discover_live_candidates(
         "djbclark-ade",
@@ -383,7 +383,7 @@ def test_verified_lead_resolves_workspace_and_window_when_inspect_omits_workspac
     state, home = tmp_path / "state", tmp_path / "paseo-home"
     home.mkdir()
     lead_of.write_repo_lead("myrepo", A, source="finish", state_dir=state, home=home)
-    ws = [{"workspaceId": WKS_LEAD, "title": "LEAD myrepo (wave 7)"}]
+    ws = [{"id": WKS_LEAD, "title": "LEAD myrepo (wave 7)"}]
 
     # Case 1: inspect omits WorkspaceId; recovered via list_agents().
     res1 = lead_of.resolve_repo_lead(
@@ -397,6 +397,7 @@ def test_verified_lead_resolves_workspace_and_window_when_inspect_omits_workspac
     assert res1["verified"] is True
     assert res1["workspace_id"] == WKS_LEAD
     assert res1["window"] == "LEAD myrepo (wave 7)"
+    assert f"workspace 'LEAD myrepo (wave 7)' ({WKS_LEAD})" in lead_of._format_human(res1)
 
     # Case 2: list_agents() empty; recovered via <paseo-home>/agents/<proj>/<id>.json.
     agent_dir = home / "agents" / "proj1"
@@ -413,6 +414,7 @@ def test_verified_lead_resolves_workspace_and_window_when_inspect_omits_workspac
     assert res2["verified"] is True
     assert res2["workspace_id"] == WKS_LEAD
     assert res2["window"] == "LEAD myrepo (wave 7)"
+    assert f"workspace '?' ({WKS_LEAD})" in lead_of.format_designation(A, workspace_id=WKS_LEAD)
 
 
 def test_worker_exclusions_and_structured_identity_beats_display_title_renames(tmp_path):

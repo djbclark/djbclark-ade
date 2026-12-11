@@ -613,12 +613,31 @@ def format_designation(
     base = f"{agent_id[:7]} ({agent_id})"
     parts: list[str] = []
     if workspace_id:
-        parts.append(f"workspace {workspace_id}")
-    if window:
+        parts.append(f"workspace {window or '?'!r} ({workspace_id})")
+    elif window:
         parts.append(f"window {window!r}")
     if tab:
         parts.append(f"tab {tab!r}")
     return f"{base} [{', '.join(parts)}]" if parts else base
+
+
+def _workspaces_by_id(list_workspaces: Callable[[], list[dict[str, Any]]] | None) -> dict[str, dict[str, Any]]:
+    """Index live CLI and daemon workspace rows by the same workspace ID."""
+    if list_workspaces is None:
+        return {}
+    try:
+        rows = list_workspaces()
+    except Exception:  # noqa: BLE001 - placement is optional to resolving the lead
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    result = {}
+    for row in rows:
+        if isinstance(row, dict):
+            workspace_id = row.get("workspaceId") or row.get("id")
+            if isinstance(workspace_id, str) and workspace_id:
+                result[workspace_id] = row
+    return result
 
 
 def discover_live_candidates(
@@ -640,16 +659,7 @@ def discover_live_candidates(
     if not isinstance(rows, list):
         return []
 
-    ws_by_id: dict[str, dict[str, Any]] = {}
-    if list_workspaces is not None:
-        try:
-            ws_rows = list_workspaces()
-            if isinstance(ws_rows, list):
-                for w in ws_rows:
-                    if isinstance(w, dict) and isinstance(w.get("workspaceId"), str):
-                        ws_by_id[w["workspaceId"]] = w
-        except Exception:  # noqa: BLE001
-            pass
+    ws_by_id = _workspaces_by_id(list_workspaces)
 
     eff_ws_state_dir = ws_state_dir
     if eff_ws_state_dir is None:
@@ -857,16 +867,9 @@ def resolve_repo_lead(
             ws_id = info.get("WorkspaceId") or info.get("workspaceId")
             if not isinstance(ws_id, str) or not ws_id:
                 ws_id = _resolve_agent_workspace_id(resolved, list_agents=list_agents, home=phome)
-            ws_name = None
-            if list_workspaces is not None and isinstance(ws_id, str):
-                try:
-                    for w in list_workspaces():
-                        if isinstance(w, dict) and w.get("workspaceId") == ws_id:
-                            raw_wn = w.get("name") if isinstance(w.get("name"), str) else w.get("title")
-                            ws_name = raw_wn if isinstance(raw_wn, str) and raw_wn.strip() else None
-                            break
-                except Exception:  # noqa: BLE001
-                    pass
+            ws_row = _workspaces_by_id(list_workspaces).get(ws_id, {}) if isinstance(ws_id, str) else {}
+            raw_wn = ws_row.get("name") or ws_row.get("title")
+            ws_name = raw_wn if isinstance(raw_wn, str) and raw_wn.strip() else None
             return {
                 "repo": clean,
                 "lead": resolved,
