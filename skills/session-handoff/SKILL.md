@@ -97,9 +97,10 @@ read.
    authenticated repo mirror automatically — it is
    `claude/hooks/handoff-tools/session_log.py` in this skill's own repo
    (`~/.claude/hooks/handoff-tools` symlinks to it), **not** on `PATH`
-   and **not** in `bin/`, and `read` needs `--state-root` as well as `--dir`:
+   and **not** in `bin/`. Run it through `uv` to supply PyYAML on clean seats.
+   The `read` command needs both `--state-root` and `--dir`.
 
-       ~/.claude/hooks/handoff-tools/.venv/bin/python \
+       uv run --no-project --with pyyaml python \
          ~/.claude/hooks/handoff-tools/session_log.py read \
          --state-root ~/.local/state/handoffs \
          --dir ~/.local/state/handoffs/<repo>/<task> \
@@ -249,7 +250,7 @@ freshness-filtered `discover` subcommand instead (#1183):
 
 1. Run:
 
-       ~/.claude/hooks/handoff-tools/.venv/bin/python \
+       uv run --no-project --with pyyaml python \
          ~/.claude/hooks/handoff-tools/session_log.py discover \
          --state-root ~/.local/state/handoffs [--max-age-days 7] [--repo-dir <repo>]
 
@@ -276,7 +277,7 @@ freshness-filtered `discover` subcommand instead (#1183):
 Use the helper — it owns caps, sidecar folding, atomicity, git anchoring,
 and pointer bookkeeping so you don't have to get them right by hand:
 
-    ~/.claude/hooks/handoff-tools/.venv/bin/python \
+    uv run --no-project --with pyyaml python \
       ~/.claude/hooks/handoff-tools/session_log.py write \
       --state-root ~/.local/state/handoffs
 
