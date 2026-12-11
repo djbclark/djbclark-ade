@@ -40,6 +40,16 @@ def quota(account):
     }
 
 
+@pytest.fixture
+def frontier_service(monkeypatch):
+    svc = ra.BY_NAME[MIT]
+    svc = replace(svc, good_at={**svc.good_at, "frontier": 1},
+                  models={**svc.models, "frontier": "claude-fable-5-2 --effort high"})
+    monkeypatch.setattr(ra, "BY_NAME", {**ra.BY_NAME, MIT: svc})
+    monkeypatch.setattr(ra, "SERVICES", [svc if item.name == MIT else item for item in ra.SERVICES])
+    return svc
+
+
 def aiuse_row(email, remaining, **fields):
     return {
         "provider": "claude", "vendor": "anthropic", "pool_id": "anthropic:subscription",
@@ -88,6 +98,25 @@ def test_snapshot_isolates_account_quota_and_excludes_pro_display_row(monkeypatc
     assert MIT not in quota
 
 
+def test_unknown_active_login_does_not_let_named_quota_fund_default(monkeypatch, account):
+    acct, _ = account
+    row = aiuse_row(acct.email, 95)
+    payload = {"fresh": True, "age_seconds": 60, "available": [row]}
+    monkeypatch.setattr(ra, "active_claude_account", lambda: None)
+    monkeypatch.setattr(ra, "_read_snapshot_file", lambda: ([row], 60))
+    monkeypatch.setattr(ra, "_aiuse_wanted", lambda: True)
+    monkeypatch.setattr(ra, "aiuse_available", lambda _: (payload, "test aiuse"))
+    monkeypatch.setattr(ra, "paseo_usage", lambda _: ([paseo_row(acct.email, 95)], "test Paseo"))
+    quota, _ = ra.load_snapshot()
+    assert "claude" not in quota
+    assert MIT not in quota
+
+    payload["available"].append(aiuse_row(None, 52))
+    quota, _ = ra.load_snapshot()
+    assert quota["claude"]["remaining"] == 52
+    assert MIT not in quota
+
+
 @pytest.mark.parametrize(("kind", "model"), [
     ("code", "claude-sonnet-5-5"),
     ("judgment", "claude-opus-5-5"),
@@ -119,6 +148,29 @@ def test_named_profile_must_be_available_locally(monkeypatch, quota):
     assert ra.route("code", quota=quota, account_pool=MIT) is None
 
 
+@pytest.mark.parametrize("target_var", ["PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET"])
+def test_named_profile_refuses_daemon_target_override(monkeypatch, quota, account, target_var):
+    acct, _ = account
+    monkeypatch.setenv(target_var, "alternate-daemon")
+    assert "requires the default Paseo daemon target" in ra._named_claude_binding_block(acct)
+    assert ra.route("code", quota=quota, account_pool=MIT) is None
+
+
+@pytest.mark.parametrize("parent", [
+    {"env": {"ANTHROPIC_API_KEY": "test-override"}},
+    {"command": "/blocked-test-command"},
+])
+def test_named_profile_rejects_inherited_parent_overrides(monkeypatch, quota, account, frontier_service, parent):
+    _, providers = account
+    providers["claude"] = {"label": "Claude", "env": {}}
+    assert ra.route("code", quota=quota, account_pool=MIT).service.name == MIT
+    providers["claude"] = parent
+    assert ra.route("code", quota=quota, account_pool=MIT) is None
+    verdict, _, reason = ra.classify_frontier_consumer(f"{MIT}/fable", provider_meta={MIT: providers[MIT]})
+    assert verdict == "indeterminate"
+    assert "base Claude provider overrides" in reason
+
+
 def test_explicit_default_waives_low_bid_cap_and_preserves_seat_and_floor(quota):
     assert ra.route("judgment", quota=quota, role="keeper").service.name == "claude"
     assert ra.route("judgment", quota=quota, account_pool="claude").service.name == "claude"
@@ -142,13 +194,8 @@ def test_missing_model_remains_indeterminate_with_no_provider_config(monkeypatch
     assert ra.classify_frontier_consumer(MIT, provider_meta={})[0] == "indeterminate"
 
 
-def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch, quota, account):
+def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch, quota, account, frontier_service):
     acct, providers = account
-    svc = ra.BY_NAME[MIT]
-    svc = replace(svc, good_at={**svc.good_at, "frontier": 1},
-                  models={**svc.models, "frontier": "claude-fable-5-2 --effort high"})
-    monkeypatch.setattr(ra, "BY_NAME", {**ra.BY_NAME, MIT: svc})
-    monkeypatch.setattr(ra, "SERVICES", [svc if item.name == MIT else item for item in ra.SERVICES])
     assert ra.reservation_peers(MIT, quota) == {MIT}
     assert MIT not in ra.reservation_peers("claude", quota)
     refusals = []
@@ -168,10 +215,48 @@ def test_verified_named_frontier_uses_own_scope_and_rechecks_binding(monkeypatch
 
     quota[MIT].update(sublimits={"fable": 20})
     monkeypatch.setattr(ra, "kind_rows", lambda *_: [{"measured_usage_pct": 35}])
-    assert not ra.pool_fits(svc, "frontier", quota[MIT])
+    assert not ra.pool_fits(frontier_service, "frontier", quota[MIT])
     assert ra.route("frontier", quota=quota, account_pool=MIT) is None
 
     # A once-valid reservation cannot admit after the provider has been rebound.
     providers[MIT]["env"] = {"CLAUDE_CONFIG_DIR": str(Path(acct.config_dir).parent / "rebound")}
     assert ra.classify_frontier_consumer(f"{MIT}/fable", provider_meta=providers)[0] == "indeterminate"
     assert ra.route("code", quota=quota, account_pool=MIT) is None
+
+
+def test_named_plan_refuses_a_remote_pin(monkeypatch, quota, capsys):
+    monkeypatch.setattr(ra, "load_snapshot", lambda: (quota, 60))
+    monkeypatch.setattr(ra, "_ledger_for_plan",
+                        lambda *_, **_kw: (quota, 60, ra._ledger.View([]), [], None, 100))
+    assert ra.main(["plan", "--kinds", "code", "--account-pool", MIT, "--host", "other-test-host", "--json"]) == 0
+    [slice_] = json.loads(capsys.readouterr().out)["slices"]
+    assert slice_["service"] is None and slice_["dispatch"] is None
+    assert "account readiness is verified locally; cannot use --host other-test-host" in slice_["why"]
+
+
+def test_named_reserve_requires_local_origin_and_target(monkeypatch, quota, frontier_service, capsys):
+    quota[MIT].update(sublimits={"fable": 59}, sublimit_ages={"fable": 25})
+    monkeypatch.setattr(ra, "load_snapshot", lambda: (quota, 60))
+    monkeypatch.setattr(ra, "_local_paseo_server_id", lambda: "srv_local")
+    reserved = []
+
+    def reserve(**kwargs):
+        reserved.append(kwargs)
+        return {"id": "test-reservation"}
+
+    monkeypatch.setattr(ra._ledger, "reserve", reserve)
+    base = ["reserve", "--kinds", "frontier", "--pool", MIT, "--holder", "test-lead", "--json"]
+    for remote in (["--origin-server-id", "srv_remote"], ["--target-server-id", "srv_remote"]):
+        assert ra.main([*base, *remote]) == 75
+        assert "verified only on this host" in capsys.readouterr().err
+    assert reserved == []
+    assert ra.main(base) == 0
+    assert (reserved[0]["origin_server_id"], reserved[0]["target_server_id"]) == ("srv_local", "srv_local")
+
+
+def test_settlement_accounts_for_named_fable_sublimit_age(quota):
+    row = {"pool": MIT}
+    quota[MIT].update(age_s=3, sublimits={"fable": 59}, sublimit_ages={"fable": 125})
+    assert ra.reading_epoch(quota, now=1000)(row) == 875
+    quota[MIT]["sublimit_ages"].clear()
+    assert ra.reading_epoch(quota, now=1000)(row) is None

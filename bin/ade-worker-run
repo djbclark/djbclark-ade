@@ -129,7 +129,6 @@ LEAD_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 SLICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 WKS_RE = re.compile(r"wks_[A-Za-z0-9]+")
 CREATED_RE = re.compile(r"^Created workspace (wks_[A-Za-z0-9]+) - ", re.M)
-NAME_LIMIT = wsn.NAME_LIMIT
 CLI_TIMEOUT = 60
 MAX_BRIEF_BYTES = 64 * 1024  # raw --brief-file cap: safely below Linux 128 KiB per-arg MAX_ARG_STRLEN and macOS ARG_MAX after footer/cwd lines
 MAX_FINAL_ARG_BYTES = 100 * 1024  # encoded single-arg ceiling checked before reserving a report stub or execing paseo
@@ -222,8 +221,7 @@ def paseo_json(args: list[str]):
 
 def build_name(kind: str, repo: str, work: str) -> str:
     try:
-        if work and (not work.isprintable() or work.strip() != work or len(work) >= NAME_LIMIT):
-            raise ValueError("window work must be trimmed and printable with fewer than 100 characters")
+        wsn.check_work(work)
         return wsn.build(kind, repo)
     except ValueError as e:
         raise Refused(str(e)) from e
@@ -1856,10 +1854,24 @@ def plan_frontier_reservation(
     _check_frontier_ledger_isolation(led)
     check_pool = target_pool
     if check_pool is None and (provider_spec or model_spec):
-        base_prov, mod = ra._split_provider_model(provider_spec, model_spec)
-        mapped = ra.dispatch_service_name(base_prov, mod) if base_prov else ""
-        if mapped in ra.BY_NAME:
-            check_pool = mapped
+        head, _, inline_model = provider_spec.partition("/")
+        stem, root, _, _ = ra._resolve_provider_ancestry(head)
+        named_claude = ra._is_named_claude_profile(stem) or (stem != "claude" and (
+            root == "claude" or stem.startswith("claude-")
+        ))
+        if named_claude:
+            # An ordinary model may carry an explicit reservation, but provider
+            # ancestry alone proves neither its billing account nor its pool.
+            account = ra._configured_claude_accounts().get(stem)
+            if account is None or root != "claude" or head.strip().lower() != stem:
+                raise Refused(f"cannot verify frontier reservation pool for {head!r}: no dedicated Claude account binding")
+            if reason := ra._named_claude_binding_block(account):
+                raise Refused(f"cannot verify frontier reservation pool for {head!r}: {reason}")
+            check_pool = stem
+        elif root:
+            mapped = ra.dispatch_service_name(root, model_spec or inline_model.strip())
+            if mapped in ra.BY_NAME:
+                check_pool = mapped
     hint = _reserve_hint(check_pool, lead=lead, repo=repo, slice_name=slice_name, default_ttl=led.DEFAULT_TTL_S)
     if rid is None:
         raise Refused(f"frontier launch on pool {target_pool!r} requires --reservation <ID>; {hint}")

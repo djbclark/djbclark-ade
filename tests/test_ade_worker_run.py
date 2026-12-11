@@ -4267,6 +4267,44 @@ def test_frontier_launch_refuses_unverified_claude_account_or_model(tmp_path, mo
     assert json.loads(ledger_path.read_text())["r"] == [original]
 
 
+@pytest.mark.parametrize("provider,pool,checked_account,diagnostic", [
+    ("claude-mit", "claude-mit", True, None),
+    ("claude-mit", "claude", True, "is for pool 'claude', not 'claude-mit'"),
+    ("claude-mit", "claude-mit", False, "Paseo profile does not prove the configured Claude account binding"),
+    ("claude-unmapped", "claude", True, "no dedicated Claude account binding"),
+])
+def test_ordinary_named_claude_launch_with_reservation_requires_verified_pool(
+    tmp_path, monkeypatch, capsys, provider, pool, checked_account, diagnostic,
+):
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    _named_claude_profile(tmp_path, monkeypatch, provider, checked_account=checked_account)
+    original = _write_ledger_row(ledger_path, rid="fr-ordinary", pool=pool, state="held")
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    import ade_claude_account
+
+    # The profile and account binding use the actual config readers. Mock the
+    # identities so no credentials or installed account are needed in this test.
+    monkeypatch.setattr(router, "active_claude_account", lambda: "default@example.com")
+    monkeypatch.setattr(ade_claude_account, "status_row", lambda *args, **kwargs: {"ready": True})
+    rc = mod.main(["--lead", LEAD, "--slice", "code", "--cwd", "/repo", "--reservation", "fr-ordinary", "--",
+                   "--provider", provider, "--model", "claude-sonnet-5-5", "--no-wait", "Write code"])
+    streams = capsys.readouterr()
+    if diagnostic is not None:
+        assert rc == 1 and diagnostic in streams.err, streams.err
+        assert not calls()
+        assert json.loads(ledger_path.read_text())["r"] == [original]
+        return
+
+    assert rc == 0, streams.err
+    assert json.loads(streams.out)["reservationAttached"] is True
+    saved, = json.loads(ledger_path.read_text())["r"]
+    assert saved["pool"] == "claude-mit" and saved["consumers"] == [AGENT]
+    launch, = [c["argv"] for c in calls() if c["argv"][0] == "run"]
+    assert launch[launch.index("--provider") + 1] == provider
+    assert launch[launch.index("--model") + 1] == "claude-sonnet-5-5"
+
+
 def test_frontier_launch_accepts_shares_pool_peer_reservation_and_attaches(tmp_path, monkeypatch):
     ledger_path, run, _ = _frontier_launch_env(tmp_path, monkeypatch)
     _write_ledger_row(ledger_path, rid="fr-neon-1", pool="antigravity-neon", state="held")

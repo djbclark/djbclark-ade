@@ -139,6 +139,7 @@ try:
     from ade_mcp_on_demand import is_task_profile
     import ade_gates  # the frontier gate: config/gates.toml [frontier], docs/gates.md
     import ade_frontier_reservations as _ledger  # the machine-wide frontier reservation ledger (docs/gates.md)
+    import ade_ws_names
     import model_family as _family  # model families (gpt-*-astra) → the newest catalog id
     import model_tiers as _model_tiers  # config/model-tiers.toml roles → ids
 except ImportError as _ade_missing:
@@ -149,7 +150,7 @@ except ImportError as _ade_missing:
     # is a bug and surfaces with its traceback.
     _here = Path(__file__).resolve().parent
     if (__name__ != "__main__" or not isinstance(_ade_missing, ModuleNotFoundError)
-            or _ade_missing.name not in ("ade_config", "ade_gates", "ade_frontier_reservations", "ade_mcp_on_demand", "model_family", "model_tiers")
+            or _ade_missing.name not in ("ade_config", "ade_gates", "ade_frontier_reservations", "ade_mcp_on_demand", "ade_ws_names", "model_family", "model_tiers")
             or (_here / f"{_ade_missing.name}.py").is_file()):
         raise
     sys.stderr.write("route_agent.py: cannot route standalone, the djbclark-ade modules (ade_config, ade_gates, ade_frontier_reservations, "
@@ -2861,15 +2862,23 @@ def _named_claude_binding_block(acct: Any, *, provider_meta: dict[str, dict[str,
     from ade_claude_account import status_row
 
     provider = acct.paseo_provider
+    if any(os.environ.get(key) for key in ("PASEO_HOST", "PASEO_DAEMON_URL", "PASEO_TARGET")):
+        return f"{provider}: local Claude account binding requires the default Paseo daemon target"
     active = active_claude_account()
     if active is None or active == acct.email:
         return f"{provider}: cannot confirm separate default and named Claude accounts"
-    entries = _paseo_config_providers() if provider_meta is None else provider_meta
+    entries = _provider_metadata(provider_meta)
     entry = entries.get(provider)
+    catalog_keys = {"label", "models", "additionalModels"}
     if (not isinstance(entry, dict) or entry.get("extends") != "claude"
             or entry.get("env") != {"CLAUDE_CONFIG_DIR": acct.config_dir}
-            or {"command", "args", "cwd", "launch"} & entry.keys()):
+            or entry.keys() - catalog_keys - {"extends", "env"}):
         return f"{provider}: Paseo profile does not prove the configured Claude account binding"
+    parent = entries.get("claude", {})
+    # A profile inherits its parent's launch command and environment. Permit
+    # catalog customizations, but require the native Claude launch and auth.
+    if parent.keys() - catalog_keys - {"env"} or parent.get("env", {}) != {}:
+        return f"{provider}: base Claude provider overrides the inherited launch or environment"
     raw_home = os.environ.get("PASEO_HOME")
     paseo_home = _ledger.resolve_paseo_home(raw_home) if raw_home else Path.home() / ".paseo"
     if status_row(acct, paseo_config=paseo_home / "config.json").get("ready") is not True:
@@ -2896,8 +2905,6 @@ def _named_claude_block(svc: Service, info: dict[str, Any]) -> str | None:
 
 def _partition_claude_accounts(rows: list[Any], active: str | None, profiles: dict[str, Any]) -> tuple[list[Any], dict[str, list[Any]]]:
     """Split authenticated, account-keyed aiuse subscription rows from the default feed."""
-    if active is None:
-        return rows, {}
     by_email = {acct.email: service for service, acct in profiles.items() if acct.email != active}
     ordinary: list[Any] = []
     named: dict[str, list[Any]] = {}
@@ -2911,7 +2918,7 @@ def _partition_claude_accounts(rows: list[Any], active: str | None, profiles: di
             continue
         # A positively identified non-default account cannot contribute to the
         # default pool. It funds its own service only with the canonical ID.
-        if row.get("vendor") == "anthropic" and row.get("pool_id") == "anthropic:subscription":
+        if active is not None and row.get("vendor") == "anthropic" and row.get("pool_id") == "anthropic:subscription":
             named.setdefault(service, []).append(row)
     return ordinary, named
 
@@ -2991,8 +2998,10 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                         age_own=(not marked_stale and _clean_age(row.get("age_seconds")) is not None
                                  and id(row) not in rejected_rows))
                         for row in payload["available"]]
-                    _, named = _partition_claude_accounts(rows, active, profiles)
-                    fresh = _providers_from_available(rows, p_age, claude_account=active)
+                    ordinary, named = _partition_claude_accounts(rows, active, profiles)
+                    # Preserve informational other-account rows when the default
+                    # login can be identified. Otherwise exclude known named rows.
+                    fresh = _providers_from_available(rows if active is not None else ordinary, p_age, claude_account=active)
                     for profile in profiles:
                         fresh.pop(profile, None)
                     fresh.update(_profile_quota(named, profiles, p_age, available=True))
@@ -3042,7 +3051,7 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
         try:
             # A known other-account display label can exclude a default-source
             # report. It cannot approve a profile or supply named-pool quota.
-            other_labels = {acct.email for acct in profiles.values() if active is not None and acct.email != active}
+            other_labels = {acct.email for acct in profiles.values() if acct.email != active}
             default_reports = [
                 row for row in rows
                 if not (isinstance(row, dict) and row.get("sourceId") == "claude"
@@ -3302,7 +3311,8 @@ def reading_epoch(quota: dict[str, Any] | None, now: float | None = None) -> Cal
     t = time.time() if now is None else now
 
     def at(row: dict[str, Any]) -> float | None:
-        info = (quota or {}).get(row["pool"])
+        pool = row["pool"]
+        info = (quota or {}).get(pool)
         # `age_own` (load_snapshot): the age is the pool's own reading's, not the payload's or the snapshot file's.
         # Require a measured top-level `remaining` (0 still qualifies) so an unavailable report cannot reconcile a release.
         measured = isinstance(info, dict) and info.get("remaining") is not None
@@ -3318,7 +3328,7 @@ def reading_epoch(quota: dict[str, Any] | None, now: float | None = None) -> Cal
                 if wa is None:
                     return None
                 age = max(age, wa)
-        if row.get("pool") == "claude":
+        if pool == "claude" or _is_named_claude_profile(pool):
             subs = info.get("sublimits")
             fable_val = subs.get("fable") if isinstance(subs, dict) else None
             if not isinstance(fable_val, (int, float)) or isinstance(fable_val, bool) or not math.isfinite(fable_val):
@@ -3420,6 +3430,14 @@ def _paseo_config_providers() -> dict[str, dict[str, Any]]:
     return {str(k).strip().lower(): v for k, v in providers.items() if isinstance(k, str) and isinstance(v, dict)}
 
 
+def _provider_metadata(overrides: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    entries = _paseo_config_providers()
+    return {**entries, **{
+        key.strip().lower(): value for key, value in (overrides or {}).items()
+        if isinstance(key, str) and isinstance(value, dict)
+    }}
+
+
 _AUTH_ENV_KEYS = frozenset({
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
@@ -3485,11 +3503,7 @@ def _resolve_provider_ancestry(
       (never raw scalar `defaultModel`/`default_model`/`model` keys); empty/absent returns `""` (unresolved).
     """
     head = raw_head.strip().lower()
-    meta = dict(_paseo_config_providers())
-    if provider_meta:
-        for k, v in provider_meta.items():
-            if isinstance(k, str) and isinstance(v, dict):
-                meta[k.strip().lower()] = v
+    meta = _provider_metadata(provider_meta)
     claude_profiles = _claude_account_profiles()
 
     has_mcp_suffix = "-mcp-" in head
@@ -5682,6 +5696,13 @@ def format_calibrate_table(report: dict[str, Any]) -> str:
 ADJUST_EXIT_REFUSED = 3
 
 
+def parse_window_middle(work: str) -> str:
+    try:
+        return ade_ws_names.check_work(work)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def add_placement_args(sp: argparse.ArgumentParser) -> None:
     """The `ade-worker-run` placement inputs `plan` and `adjust` put into every dispatch line (rd-01)."""
     sp.add_argument("--lead", help="your own agent id, for ade-worker-run --lead (default: $PASEO_AGENT_ID, else `herdr` in a Herdr pane: ade-worker-run binds the pane to its Paseo agent; `none` means the same)")
@@ -5689,7 +5710,8 @@ def add_placement_args(sp: argparse.ArgumentParser) -> None:
                     help="slice name per kind, in --kinds order (repeat), for ade-worker-run --slice")
     sp.add_argument("--cwd", help="the WORKER box's directory (the repo checkout, ~/src/<repo>), for ade-worker-run --cwd; "
                     "the slice's worktree goes in the brief, not here")
-    sp.add_argument("--window-middle", help="optional compatibility work label stored in WORKER box registry metadata (`WORKERS <repo>`), for ade-worker-run --window-middle: "
+    sp.add_argument("--window-middle", type=parse_window_middle,
+                    help="optional compatibility work label stored in WORKER box registry metadata (`WORKERS <repo>`), for ade-worker-run --window-middle: "
                     "box a launch opens or picks among several the lead owns, never opens another (default: workers)")
     sp.add_argument("--worker-repo", help="window repo name for ade-worker-run --repo, when the cwd's own is not the one wanted")
     sp.add_argument("--reservation", help="active frontier reservation id to bind into ade-worker-run --reservation (placed before `--`)")
@@ -6124,13 +6146,19 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         svc = BY_NAME.get(args.pool)
         if svc is None:
             parser.error(f"unknown pool {args.pool!r}; a service name (route_agent.py services), e.g. codex, claude, antigravity-neon")
-        if _is_named_claude_profile(svc.acp_agent):
+        named = _is_named_claude_profile(svc.acp_agent)
+        origin_srv = getattr(args, "origin_server_id", None)
+        target_srv = getattr(args, "target_server_id", None)
+        if named:
             info = quota.get(svc.name) or {}
             if reason := _named_claude_frontier_block(svc, info) or _named_claude_block(svc, info):
                 raise _ledger.Refused(reason)
-            target_server_id = getattr(args, "target_server_id", None)
-            if target_server_id and target_server_id != _local_paseo_server_id():
+            local_srv = _local_paseo_server_id()
+            if local_srv is None:
+                raise _ledger.Refused(f"{svc.name}: cannot verify the local Paseo server identity")
+            if any(server_id not in (None, local_srv) for server_id in (origin_srv, target_srv)):
                 raise _ledger.Refused(f"{svc.name}: named Claude account readiness is verified only on this host")
+            origin_srv = target_srv = local_srv
         if args.estimate is not None:
             estimate = args.estimate
         else:
@@ -6157,14 +6185,12 @@ def _ledger_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             short = estimate_shortfall(left.get(svc.name) or {}, estimate)
             if short:
                 return f"headroom: the requested estimate of {estimate:g}% does not fit {svc.name}: {short}"
-            if _is_named_claude_profile(svc.acp_agent):
+            if named:
                 fable_left = _pct(((left.get(svc.name) or {}).get("sublimits") or {}).get("fable"))
                 if fable_left is None or estimate > fable_left:
                     return f"headroom: the requested estimate of {estimate:g}% exceeds {svc.name}'s Fable sublimit"
             return None
 
-        origin_srv = getattr(args, "origin_server_id", None)
-        target_srv = getattr(args, "target_server_id", None)
         if _ledger._resolve_nats_backend(None, None) is not None and not origin_srv:
             prod_err = _ledger.production_daemon_error()
             if prod_err is not None:
@@ -6402,8 +6428,14 @@ def main(argv: list[str] | None = None) -> int:
             snap = _fr.load_fleet_snapshot()
         except ImportError:
             _fr = None
+        req_host = "local" if args.local_only else args.host or "auto"
+        local_host = _fr.local_host_name() if _fr is not None else None
+        if req_host not in ("auto", "local", local_host):
+            for i, (kind, choice) in enumerate(rows):
+                if choice is not None and _is_named_claude_profile(choice.service.acp_agent):
+                    rows[i] = (kind, None)
+                    refusals[i] = f"{choice.service.name}: account readiness is verified locally; cannot use --host {req_host}"
         if _fr is not None and snap is not None:
-            req_host = "local" if getattr(args, "local_only", False) else (getattr(args, "host", None) or "auto")
             req_os = getattr(args, "target_os", None)
             req_caps = list(getattr(args, "require_cap", None) or [])
             cwd_repo = Path(args.cwd).expanduser() if getattr(args, "cwd", None) else Path.cwd()
